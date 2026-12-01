@@ -38,8 +38,9 @@ final class CenterWallpaperTransitionManager {
             let win = NSWindow(contentRect: screenFrame, styleMask: [.borderless], backing: .buffered, defer: false)
             win.isOpaque = false
             win.backgroundColor = .clear
+            win.isRestorable = false
             win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
-            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone, .fullScreenDisallowsTiling]
             win.ignoresMouseEvents = true
 
             let iv = NSView(frame: screenFrame)

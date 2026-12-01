@@ -241,7 +241,7 @@ class CenteredTextFieldCell: NSTextFieldCell {
     }
 }
 
-class MasterWidgetWindow: NSWindow {
+class MasterWidgetWindow: NSPanel {
     override var canBecomeKey: Bool  { true }
     override var canBecomeMain: Bool { false }
 }

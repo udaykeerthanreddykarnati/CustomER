@@ -153,10 +153,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
         notchWin.isFloatingPanel = true
         notchWin.hidesOnDeactivate = false
+        notchWin.isRestorable = false
         notchWin.isOpaque = false
         notchWin.backgroundColor = .clear
         notchWin.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 3)
-        notchWin.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
+        notchWin.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenNone, .fullScreenDisallowsTiling]
         notchWin.hasShadow = false
         notchWin.ignoresMouseEvents = false
         notchWin.contentView = NotchWidgetView(frame: NSRect(origin: .zero, size: initialSize))
@@ -337,12 +338,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func addWindow(rect: NSRect, view: NSView) -> NSWindow {
-        let win = MasterWidgetWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        let win = MasterWidgetWindow(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        win.isFloatingPanel = false
+        win.hidesOnDeactivate = false
+        win.becomesKeyOnlyIfNeeded = true
+        win.isRestorable = false
         win.isOpaque = false
         win.backgroundColor = .clear
         win.level = NSWindow.Level(rawValue: -1)
-        win.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
-        win.isMovableByWindowBackground = true
+        win.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenNone, .fullScreenDisallowsTiling]
+        win.isMovableByWindowBackground = false
         win.hasShadow = false
         win.contentView = view
         win.orderFrontRegardless()

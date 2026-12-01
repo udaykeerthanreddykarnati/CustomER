@@ -298,14 +298,18 @@ class AddHabitPanel: NSView, NSTextFieldDelegate {
 }
 
 class DraggableListContainer: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
     override func mouseDown(with event: NSEvent) {
-        window?.performDrag(with: event)
+        enclosingScrollView?.superview?.mouseDown(with: event)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        enclosingScrollView?.superview?.mouseDragged(with: event)
+    }
+    override func mouseUp(with event: NSEvent) {
+        enclosingScrollView?.superview?.mouseUp(with: event)
     }
 }
 
 class HabitsView: BaseWidgetView {
-    override var mouseDownCanMoveWindow: Bool { true }
     private var rows: [UUID: HabitRowView] = [:]
     private var panelShown = false
     private var lastCycleKey: String = HabitStore.currentCycleKey()
