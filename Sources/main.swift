@@ -35,6 +35,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var wallpaperHotKeyRef: EventHotKeyRef?
     private var themeHotKeyRef: EventHotKeyRef?
     private var desktopHotKeyRef: EventHotKeyRef?
+    private var photoHotKeyRef: EventHotKeyRef?
     private var savedVisibility: [String: Bool] = [:]
     private let visibilityURL = AppPaths.file("widget_visibility.json")
 
@@ -118,8 +119,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         wallpaperWindow = wallWin
 
         // 14. Theme & Style Customizer (Option + E)
-        let styleWin = spawnWidget(key: "theme_customizer", defaultRect: NSRect(x: 612, y: 540, width: 486, height: 75), hidden: true) { ThemeCustomizerView(frame: $0) }
+        let styleWin = spawnWidget(key: "theme_customizer", defaultRect: NSRect(x: 612, y: 540, width: ThemeCustomizerView.menuWidth, height: 290), hidden: true) { ThemeCustomizerView(frame: $0) }
         themeCustomizerWindow = styleWin
+
+        // 14.5 Desktop Photo Widgets (Option + P, or + Photo in Option + E)
+        PhotoWidgetManager.shared.configure { [weak self] rect, view in
+            guard let self = self else { fatalError() }
+            return self.createDesktopWindow(rect: rect, view: view, trackInAppWindows: false)
+        }
+        PhotoWidgetManager.shared.restoreAll(hidden: savedVisibility["photos"] == false)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(syncPhotoVisibilityFromManager),
+            name: PhotoWidgetStore.photosChangedNotification,
+            object: nil
+        )
 
         // 15. BoringNotch-Style Themed Dynamic Notch (Enabled by default; toggle with `widgets hide notch`)
         setupNotchWidget(hidden: false)
@@ -174,6 +188,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 win.setFrameOrigin(clamped)
             }
         }
+        PhotoWidgetManager.shared.clampAllToScreens()
     }
 
     // MARK: - DistributedNotificationCenter IPC
@@ -185,12 +200,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             switch action {
             case "kill_app":
                 NSApp.terminate(nil); return
+            case "add_photo":
+                PhotoWidgetManager.shared.promptAddPhotoWidget(); return
             case "hide_all", "kill_all", "close_all":
-                self.widgetWindows.values.forEach { $0.orderOut(nil) }; return
+                self.widgetWindows.values.forEach { $0.orderOut(nil) }
+                PhotoWidgetManager.shared.hideAll()
+                return
             case "show_all", "open_all":
                 for (key, win) in self.widgetWindows where key != "wallpaper_switcher" && key != "theme_customizer" && key != "notch" {
                     win.orderFrontRegardless()
                 }
+                PhotoWidgetManager.shared.showAll()
                 return
             case "set_font":
                 if let fontName = userInfo["value"] { ThemeManager.shared.customFontName = fontName }; return
@@ -217,13 +237,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if rawWidgetKey.isEmpty || rawWidgetKey == "all" {
                 if ["hide", "kill", "close"].contains(action) {
                     self.widgetWindows.values.forEach { $0.orderOut(nil) }
+                    PhotoWidgetManager.shared.hideAll()
                 } else if ["show", "open"].contains(action) {
                     self.widgetWindows.values.forEach { $0.orderFrontRegardless() }
+                    PhotoWidgetManager.shared.showAll()
                 }
                 return
             }
 
             let widgetKey = self.canonicalWidgetKey(rawWidgetKey)
+            if widgetKey == "photos" {
+                switch action {
+                case "add", "new", "create":
+                    PhotoWidgetManager.shared.promptAddPhotoWidget()
+                case "hide", "kill", "close":
+                    PhotoWidgetManager.shared.hideAll()
+                    self.setWidgetVisible("photos", visible: false)
+                case "show", "open":
+                    PhotoWidgetManager.shared.showAll()
+                    self.setWidgetVisible("photos", visible: true)
+                case "toggle":
+                    let nextVisible = PhotoWidgetManager.shared.toggleAll()
+                    self.setWidgetVisible("photos", visible: nextVisible)
+                default: break
+                }
+                return
+            }
+
             guard let win = self.widgetWindows[widgetKey] else { return }
 
             switch action {
@@ -267,6 +307,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case "wallpaper", "switcher", "wallpaper_switcher": return "wallpaper_switcher"
         case "theme", "styles", "style", "theme_customizer": return "theme_customizer"
         case "notch", "dynamic_island", "pill", "notch_widget": return "notch"
+        case "photo", "photos", "image", "images", "pic", "pics": return "photos"
         default: return key
         }
     }
@@ -284,6 +325,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 case 1: appDelegate.toggleWallpaperWindow()
                 case 2: appDelegate.toggleThemeCustomizerWindow()
                 case 3: appDelegate.toggleDesktopIcons()
+                case 4: appDelegate.promptAddPhotoWidget()
                 default: break
                 }
             }
@@ -293,6 +335,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         RegisterEventHotKey(13, UInt32(optionKey), EventHotKeyID(signature: OSType(0x57414C4C), id: 1), GetApplicationEventTarget(), 0, &wallpaperHotKeyRef)
         RegisterEventHotKey(14, UInt32(optionKey), EventHotKeyID(signature: OSType(0x5448454D), id: 2), GetApplicationEventTarget(), 0, &themeHotKeyRef)
         RegisterEventHotKey(2,  UInt32(optionKey), EventHotKeyID(signature: OSType(0x4445534B), id: 3), GetApplicationEventTarget(), 0, &desktopHotKeyRef)
+        RegisterEventHotKey(35, UInt32(optionKey), EventHotKeyID(signature: OSType(0x50484F54), id: 4), GetApplicationEventTarget(), 0, &photoHotKeyRef)
     }
 
     @objc func toggleDesktopIcons() {
@@ -324,12 +367,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func toggleThemeCustomizerWindow() {
         guard isDesktopOrAppFrontmost(), let win = themeCustomizerWindow else { return }
-        if win.isVisible { win.orderOut(nil) }
-        else { win.level = .floating; win.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+        if win.isVisible {
+            win.orderOut(nil)
+        } else {
+            (win.contentView as? ThemeCustomizerView)?.prepareToShow()
+            win.level = .floating
+            win.makeKeyAndOrderFront(nil)
+            if let view = win.contentView { win.makeFirstResponder(view) }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    @objc private func syncPhotoVisibilityFromManager() {
+        let shouldBeVisible = !PhotoWidgetManager.shared.arePhotosHidden
+        if savedVisibility["photos"] != shouldBeVisible {
+            setWidgetVisible("photos", visible: shouldBeVisible)
+        }
+    }
+
+    func promptAddPhotoWidget() {
+        guard isDesktopOrAppFrontmost() else { return }
+        PhotoWidgetManager.shared.promptAddPhotoWidget()
     }
 
     @objc private func activeAppDidChange(_ notif: Notification) {
-        if NSColorPanel.shared.isVisible || NSFontPanel.shared.isVisible { return }
+        if NSColorPanel.shared.isVisible || NSFontPanel.shared.isVisible || PhotoWidgetManager.shared.isPickerOpen { return }
         if !isDesktopOrAppFrontmost() {
             wallpaperWindow?.orderOut(nil)
             themeCustomizerWindow?.orderOut(nil)
@@ -338,6 +400,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func addWindow(rect: NSRect, view: NSView) -> NSWindow {
+        createDesktopWindow(rect: rect, view: view, trackInAppWindows: true)
+    }
+
+    @discardableResult
+    private func createDesktopWindow(rect: NSRect, view: NSView, trackInAppWindows: Bool) -> NSWindow {
         let win = MasterWidgetWindow(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         win.isFloatingPanel = false
         win.hidesOnDeactivate = false
@@ -351,7 +418,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         win.hasShadow = false
         win.contentView = view
         win.orderFrontRegardless()
-        windows.append(win)
+        if trackInAppWindows {
+            windows.append(win)
+        }
         return win
     }
 }
