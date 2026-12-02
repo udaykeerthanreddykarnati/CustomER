@@ -157,7 +157,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         notchWin.isOpaque = false
         notchWin.backgroundColor = .clear
         notchWin.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 3)
-        notchWin.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenNone, .fullScreenDisallowsTiling]
+        notchWin.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary, .fullScreenDisallowsTiling]
         notchWin.hasShadow = false
         notchWin.ignoresMouseEvents = false
         notchWin.contentView = NotchWidgetView(frame: NSRect(origin: .zero, size: initialSize))
