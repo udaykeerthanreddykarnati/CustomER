@@ -226,7 +226,8 @@ private final class FirstMouseContainerView: NSView {
 
 // MARK: - Non-Activating Top Notch Panel (Responds on First Click, Never Steals App Focus)
 class NotchWidgetWindow: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowKeyForInput: Bool = false
+    override var canBecomeKey: Bool { allowKeyForInput }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
@@ -234,7 +235,7 @@ class NotchWidgetWindow: NSPanel {
 }
 
 // MARK: - BoringNotch-Inspired Themed Notch View
-class NotchWidgetView: NSView {
+class NotchWidgetView: NSView, NSTextFieldDelegate {
     let widgetKey = "notch"
 
     private enum NotchState {
@@ -309,18 +310,21 @@ class NotchWidgetView: NSView {
     // Tab 2: Minimal Pomodoro Focus Timer
     private let pomoContainer = FirstMouseContainerView()
     private let pomoCard = NSView()
-    private let pomoModeLabel = NSTextField()
+    private let pomoModeBtn = NSButton()
     private let pomoTimeLabel = NSTextField()
+    private let pomoCustomField = NSTextField()
     private let pomoPreset25Btn = NSButton()
     private let pomoPreset50Btn = NSButton()
     private let pomoPreset5Btn = NSButton()
     private let pomoStartBtn = NSButton()
     private let pomoResetBtn = NSButton()
 
+    private var pomoFocusDurationSec: Int = 25 * 60
     private var pomoDurationSec: Int = 25 * 60
     private var pomoRemainingSec: Int = 25 * 60
     private var pomoIsBreak: Bool = false
     private var pomoRunning: Bool = false
+    private var isEditingPomoTime: Bool = false
     private var pomoEndDate: Date?
     private var pomoTimer: Timer?
 
@@ -362,6 +366,12 @@ class NotchWidgetView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        let savedFocusSec = UserDefaults.standard.integer(forKey: "pomo_focus_duration_sec")
+        if savedFocusSec >= 60 && savedFocusSec <= 180 * 60 {
+            pomoFocusDurationSec = savedFocusSec
+            pomoDurationSec = savedFocusSec
+            pomoRemainingSec = savedFocusSec
+        }
         build()
         setupObservers()
         refreshMediaState()
@@ -578,10 +588,14 @@ class NotchWidgetView: NSView {
         pomoCard.wantsLayer = true
         pomoContainer.addSubview(pomoCard)
 
-        pomoModeLabel.font = dynamicFont(size: 9.5, weight: .bold)
-        pomoModeLabel.isEditable = false; pomoModeLabel.isBordered = false
-        pomoModeLabel.drawsBackground = false; pomoModeLabel.backgroundColor = .clear
-        pomoCard.addSubview(pomoModeLabel)
+        pomoModeBtn.title = "FOCUS"
+        pomoModeBtn.font = dynamicFont(size: 9.5, weight: .bold)
+        pomoModeBtn.alignment = .left
+        pomoModeBtn.isBordered = false
+        pomoModeBtn.wantsLayer = true
+        pomoModeBtn.target = self
+        pomoModeBtn.action = #selector(togglePomoMode)
+        pomoCard.addSubview(pomoModeBtn)
 
         let timerCell = CenteredTextFieldCell(textCell: "25:00")
         timerCell.alignment = .left
@@ -592,6 +606,19 @@ class NotchWidgetView: NSView {
         pomoTimeLabel.isEditable = false; pomoTimeLabel.isBordered = false
         pomoTimeLabel.drawsBackground = false; pomoTimeLabel.backgroundColor = .clear
         pomoCard.addSubview(pomoTimeLabel)
+
+        pomoCustomField.isEditable = true
+        pomoCustomField.isSelectable = true
+        pomoCustomField.isBordered = false
+        pomoCustomField.drawsBackground = false
+        pomoCustomField.wantsLayer = true
+        pomoCustomField.focusRingType = .none
+        pomoCustomField.alignment = .center
+        pomoCustomField.font = NSFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
+        pomoCustomField.placeholderString = "25"
+        pomoCustomField.delegate = self
+        pomoCustomField.isHidden = true
+        pomoCard.addSubview(pomoCustomField)
 
         setupPomoBtn(pomoPreset25Btn, title: "25m", fontSize: 10, action: #selector(selectPomo25))
         setupPomoBtn(pomoPreset50Btn, title: "50m", fontSize: 10, action: #selector(selectPomo50))
@@ -701,6 +728,9 @@ class NotchWidgetView: NSView {
     }
 
     private func applyState(_ newState: NotchState, animated: Bool) {
+        if newState != .open && isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+        }
         let previousState = state
         state = newState
         if newState == .open && previousState != .open {
@@ -982,7 +1012,7 @@ class NotchWidgetView: NSView {
         guard openWatchdogTimer == nil else { return }
         openWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             guard let self = self, self.state == .open, !self.isPinned, !self.isDraggingFileOver,
-                  let w = self.window else { return }
+                  !self.isEditingPomoTime, let w = self.window else { return }
             if !w.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) {
                 self.scheduleCollapse(delay: 0.12)
             }
@@ -1068,8 +1098,11 @@ class NotchWidgetView: NSView {
         // 4. Pomodoro Tab layout
         pomoContainer.frame = NSRect(x: innerX, y: bodyY, width: innerW, height: bodyH)
         pomoCard.frame = pomoContainer.bounds
-        pomoModeLabel.frame = NSRect(x: 18, y: bodyH - 30, width: 140, height: 16)
-        pomoTimeLabel.frame = NSRect(x: 16, y: 20, width: 196, height: bodyH - 54)
+        pomoModeBtn.frame = NSRect(x: 18, y: bodyH - 30, width: 100, height: 16)
+        let timeBoxH = bodyH - 54
+        pomoTimeLabel.frame = NSRect(x: 16, y: 20, width: 196, height: timeBoxH)
+        let fieldH: CGFloat = 42
+        pomoCustomField.frame = NSRect(x: 16, y: 20 + (timeBoxH - fieldH) / 2, width: 184, height: fieldH)
         let pRightX: CGFloat = 226
         let pRightW = max(120, innerW - pRightX - 18)
         let pGap: CGFloat = 8
@@ -1142,12 +1175,20 @@ class NotchWidgetView: NSView {
         }
 
         // Pomodoro colors
-        pomoModeLabel.textColor = kAccent
-        pomoModeLabel.font = dynamicFont(size: 9.5, weight: .bold)
+        pomoModeBtn.font = dynamicFont(size: 9.5, weight: .bold)
+        pomoModeBtn.contentTintColor = kAccent
+        pomoModeBtn.layer?.backgroundColor = NSColor.clear.cgColor
         pomoTimeLabel.textColor = kText
+        pomoCustomField.textColor = kText
+        pomoCustomField.layer?.backgroundColor = kBg.cgColor
+        pomoCustomField.layer?.borderWidth = max(1.0, kBorderWidth)
+        pomoCustomField.layer?.borderColor = kAccent.cgColor
+        pomoCustomField.layer?.cornerRadius = kRadius / 2
+
         styleHeaderButton(pomoPreset25Btn, active: !pomoIsBreak && pomoDurationSec == 25 * 60, onAccent: onAccent)
         styleHeaderButton(pomoPreset50Btn, active: !pomoIsBreak && pomoDurationSec == 50 * 60, onAccent: onAccent)
         styleHeaderButton(pomoPreset5Btn, active: pomoIsBreak && pomoDurationSec == 5 * 60, onAccent: onAccent)
+
         pomoStartBtn.font = dynamicFont(size: 11, weight: .bold)
         pomoStartBtn.layer?.borderWidth = kBorderWidth
         pomoStartBtn.layer?.borderColor = kBorder.cgColor
@@ -1251,14 +1292,14 @@ class NotchWidgetView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard state == .open, !isPinned, !isDraggingFileOver else { return }
+        guard state == .open, !isPinned, !isDraggingFileOver, !isEditingPomoTime else { return }
         scheduleCollapse()
     }
 
     private func scheduleCollapse(delay: TimeInterval = 0.28) {
         hoverCloseWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isPinned, !self.isDraggingFileOver else { return }
+            guard let self = self, !self.isPinned, !self.isDraggingFileOver, !self.isEditingPomoTime else { return }
             self.applyState(self.collapsedTargetState, animated: true)
         }
         hoverCloseWorkItem = item
@@ -1272,12 +1313,23 @@ class NotchWidgetView: NSView {
             return
         }
         let pt = convert(event.locationInWindow, from: nil)
+        if activeTab == .pomo {
+            let ptInCard = pomoCard.convert(pt, from: self)
+            if pomoTimeLabel.frame.contains(ptInCard) {
+                if isEditingPomoTime {
+                    endPomoTimeEdit(commit: false)
+                } else {
+                    beginPomoTimeEdit()
+                }
+                return
+            }
+        }
         let hit = super.hitTest(pt)
-        if hit is NSButton || hit is NotchProgressView || hit is ShelfItemView {
+        if hit is NSButton || hit is NSTextField || hit is NSTextView || hit is NotchProgressView || hit is ShelfItemView {
             super.mouseDown(with: event)
             return
         }
-        if !isPinned && Date().timeIntervalSince(lastOpenedAt) > 0.25 {
+        if !isPinned && !isEditingPomoTime && Date().timeIntervalSince(lastOpenedAt) > 0.25 {
             applyState(collapsedTargetState, animated: true)
         }
     }
@@ -1383,6 +1435,7 @@ class NotchWidgetView: NSView {
 
     // MARK: - Header Actions & Pomodoro Timer
     @objc private func selectHomeTab() {
+        endPomoTimeEdit(commit: false)
         activeTab = .home
         applyThemeColors()
         applyState(.open, animated: false)
@@ -1395,16 +1448,33 @@ class NotchWidgetView: NSView {
     }
 
     @objc private func selectShelfTab() {
+        endPomoTimeEdit(commit: false)
         activeTab = .shelf
         applyThemeColors()
         applyState(.open, animated: false)
+    }
+
+    @objc private func togglePomoMode() {
+        pomoIsBreak.toggle()
+        if !pomoIsBreak {
+            saveFocusDurationPreference(pomoDurationSec)
+        }
+        updatePomoUI()
+        applyThemeColors()
     }
 
     @objc private func selectPomo25() { setPomoPreset(minutes: 25, isBreak: false) }
     @objc private func selectPomo50() { setPomoPreset(minutes: 50, isBreak: false) }
     @objc private func selectPomo5()  { setPomoPreset(minutes: 5, isBreak: true) }
 
+    private func saveFocusDurationPreference(_ sec: Int) {
+        let clamped = max(60, min(180 * 60, sec))
+        pomoFocusDurationSec = clamped
+        UserDefaults.standard.set(clamped, forKey: "pomo_focus_duration_sec")
+    }
+
     private func setPomoPreset(minutes: Int, isBreak: Bool) {
+        endPomoTimeEdit(commit: false)
         pomoTimer?.invalidate()
         pomoTimer = nil
         pomoRunning = false
@@ -1412,11 +1482,136 @@ class NotchWidgetView: NSView {
         pomoIsBreak = isBreak
         pomoDurationSec = minutes * 60
         pomoRemainingSec = pomoDurationSec
+        if !isBreak {
+            saveFocusDurationPreference(pomoDurationSec)
+        }
         updatePomoUI()
         applyThemeColors()
     }
 
+    private func beginPomoTimeEdit() {
+        guard !isEditingPomoTime else { return }
+        isEditingPomoTime = true
+        hoverCloseWorkItem?.cancel()
+
+        let baseSec = pomoRunning ? pomoRemainingSec : pomoDurationSec
+        if baseSec % 60 == 0 {
+            pomoCustomField.stringValue = "\(baseSec / 60)"
+        } else {
+            pomoCustomField.stringValue = String(format: "%d:%02d", baseSec / 60, baseSec % 60)
+        }
+
+        pomoTimeLabel.isHidden = true
+        pomoCustomField.isHidden = false
+
+        if let notchWin = window as? NotchWidgetWindow {
+            notchWin.allowKeyForInput = true
+            notchWin.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            notchWin.makeFirstResponder(pomoCustomField)
+        }
+        pomoCustomField.currentEditor()?.selectAll(nil)
+        applyThemeColors()
+    }
+
+    private func endPomoTimeEdit(commit: Bool) {
+        guard isEditingPomoTime else { return }
+        if commit, let sec = Self.parseCustomDurationSeconds(pomoCustomField.stringValue) {
+            pomoTimer?.invalidate()
+            pomoTimer = nil
+            pomoRunning = false
+            pomoEndDate = nil
+            pomoDurationSec = sec
+            pomoRemainingSec = sec
+            if !pomoIsBreak {
+                saveFocusDurationPreference(sec)
+            }
+        }
+
+        isEditingPomoTime = false
+        pomoCustomField.isHidden = true
+        pomoTimeLabel.isHidden = false
+
+        if let notchWin = window as? NotchWidgetWindow {
+            notchWin.makeFirstResponder(nil)
+            notchWin.allowKeyForInput = false
+        }
+        updatePomoUI()
+        applyThemeColors()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            endPomoTimeEdit(commit: true)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            endPomoTimeEdit(commit: false)
+            return true
+        }
+        return false
+    }
+
+    static func parseCustomDurationSeconds(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        let minSec = 10
+        let maxSec = 180 * 60
+
+        if trimmed.contains(":") {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]), m >= 0, s >= 0, s < 60 {
+                let total = m * 60 + s
+                guard total > 0 else { return nil }
+                return max(minSec, min(maxSec, total))
+            }
+            if parts.count == 3, let h = Int(parts[0]), let m = Int(parts[1]), let s = Int(parts[2]),
+               h >= 0, m >= 0, m < 60, s >= 0, s < 60 {
+                let total = h * 3600 + m * 60 + s
+                guard total > 0 else { return nil }
+                return max(minSec, min(maxSec, total))
+            }
+            return nil
+        }
+
+        if trimmed.contains("h") || trimmed.contains("m") || trimmed.contains("s") {
+            let compact = trimmed.replacingOccurrences(of: " ", with: "")
+            var totalSeconds: Double = 0
+            var numBuffer = ""
+            var parsedAnyUnit = false
+
+            for ch in compact {
+                if ch.isNumber || ch == "." {
+                    numBuffer.append(ch)
+                } else if (ch == "h" || ch == "m" || ch == "s"), let val = Double(numBuffer), val >= 0 {
+                    parsedAnyUnit = true
+                    switch ch {
+                    case "h": totalSeconds += val * 3600.0
+                    case "m": totalSeconds += val * 60.0
+                    case "s": totalSeconds += val
+                    default: break
+                    }
+                    numBuffer = ""
+                } else {
+                    return nil
+                }
+            }
+            if !numBuffer.isEmpty || !parsedAnyUnit || totalSeconds <= 0 { return nil }
+            return max(minSec, min(maxSec, Int(round(totalSeconds))))
+        }
+
+        if let mins = Double(trimmed), mins > 0 {
+            let total = Int(round(mins * 60.0))
+            return max(minSec, min(maxSec, total))
+        }
+        return nil
+    }
+
     @objc private func togglePomo() {
+        if isEditingPomoTime {
+            endPomoTimeEdit(commit: true)
+        }
         if pomoRunning {
             if let end = pomoEndDate {
                 pomoRemainingSec = max(0, Int(ceil(end.timeIntervalSinceNow)))
@@ -1438,6 +1633,9 @@ class NotchWidgetView: NSView {
     }
 
     @objc private func resetPomo() {
+        if isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+        }
         pomoTimer?.invalidate()
         pomoTimer = nil
         pomoRunning = false
@@ -1469,8 +1667,8 @@ class NotchWidgetView: NSView {
             pomoRemainingSec = 5 * 60
         } else {
             pomoIsBreak = false
-            pomoDurationSec = 25 * 60
-            pomoRemainingSec = 25 * 60
+            pomoDurationSec = pomoFocusDurationSec
+            pomoRemainingSec = pomoFocusDurationSec
         }
         let bannerText = wasBreak ? "BREAK DONE - READY TO FOCUS" : "FOCUS DONE - 5m BREAK READY"
         updatePomoUI()
@@ -1491,9 +1689,13 @@ class NotchWidgetView: NSView {
 
     private func updatePomoUI() {
         let formatted = String(format: "%02d:%02d", pomoRemainingSec / 60, pomoRemainingSec % 60)
+        let timerFontSize: CGFloat = (pomoRemainingSec >= 6000) ? 31.0 : 36.0
+        let timerFont = NSFont.monospacedDigitSystemFont(ofSize: timerFontSize, weight: .bold)
+        pomoTimeLabel.font = timerFont
+        (pomoTimeLabel.cell as? CenteredTextFieldCell)?.font = timerFont
         pomoTimeLabel.stringValue = formatted
         compactPomoTime.stringValue = formatted
-        pomoModeLabel.stringValue = pomoIsBreak ? "BREAK" : "FOCUS"
+        pomoModeBtn.title = pomoIsBreak ? "BREAK" : "FOCUS"
         compactPomoTag.stringValue = pomoIsBreak ? "BRK" : "FOC"
         pomoStartBtn.title = pomoRunning ? "PAUSE" : "START"
         pomoTabBtn.title = pomoRunning ? formatted : "POMO"
