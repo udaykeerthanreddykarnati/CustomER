@@ -3,7 +3,7 @@ import CoreImage
 import Foundation
 
 // MARK: - 1. REMINDERS WIDGET (tututodo)
-struct Reminder: Codable {
+struct Reminder: Codable, Equatable {
     var id: UUID
     var title: String
     var isCompleted: Bool
@@ -72,7 +72,10 @@ final class ReminderStore {
 
     /// Per-task conflict-safe merge using `updatedAt` timestamps and soft-delete tombstones.
     func mergeFromRemote(_ remoteItems: [Reminder]) {
-        var byID: [UUID: Reminder] = Dictionary(uniqueKeysWithValues: allRecords.map { ($0.id, $0) })
+        var byID: [UUID: Reminder] = Dictionary(
+            allRecords.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+        )
         for remote in remoteItems {
             if let local = byID[remote.id] {
                 if remote.updatedAt > local.updatedAt {
@@ -129,11 +132,13 @@ final class ReminderStore {
 
     func clearCompleted() {
         let now = Date().timeIntervalSince1970
+        var changed = false
         for i in allRecords.indices where allRecords[i].isCompleted && !allRecords[i].isDeleted {
             allRecords[i].isDeleted = true
             allRecords[i].updatedAt = now
+            changed = true
         }
-        save()
+        if changed { save() }
     }
 
     func updateTitle(id: UUID, title: String) {
@@ -146,7 +151,14 @@ final class ReminderStore {
 }
 
 class ReminderRowView: NSView {
-    var reminder: Reminder { didSet { updateUI() } }
+    private static let starAmber = NSColor(hex: "#F59E0B") ?? .systemOrange
+    private static let starAmberBorder = NSColor(hex: "#D97706") ?? .systemOrange
+
+    var reminder: Reminder {
+        didSet {
+            if reminder != oldValue { updateUI() }
+        }
+    }
     var onToggle:     ((UUID) -> Void)?
     var onStarToggle: ((UUID) -> Void)?
     var onDelete:     ((UUID) -> Void)?
@@ -174,7 +186,7 @@ class ReminderRowView: NSView {
         check.wantsLayer = true; check.layer?.cornerRadius = 4; check.layer?.borderWidth = kBorderWidth; check.layer?.borderColor = kBorder.cgColor
         check.target = self; check.action = #selector(toggleTapped); addSubview(check)
 
-        label.isBordered = false; label.backgroundColor = .clear; label.isEditable = false
+        label.isBordered = false; label.drawsBackground = false; label.backgroundColor = .clear; label.isEditable = false
         label.lineBreakMode = .byTruncatingTail
         let dclick = NSClickGestureRecognizer(target: self, action: #selector(editTapped))
         dclick.numberOfClicksRequired = 2
@@ -197,9 +209,15 @@ class ReminderRowView: NSView {
     }
 
     func updateUI() {
+        layer?.cornerRadius = kRadius / 2
         layer?.backgroundColor = kSurface.cgColor
+        check.layer?.borderWidth = kBorderWidth
         check.layer?.borderColor = kBorder.cgColor
         check.layer?.backgroundColor = reminder.isCompleted ? kBorder.cgColor : NSColor.clear.cgColor
+        starBtn.layer?.borderWidth = kBorderWidth
+        del.font = dynamicFont(size: 10)
+        del.contentTintColor = kDim
+
         if reminder.isCompleted {
             check.attributedTitle = NSAttributedString(string: "✓", attributes: [.font: dynamicFont(size: 10, weight: .bold), .foregroundColor: NSColor.white])
         } else {
@@ -207,10 +225,11 @@ class ReminderRowView: NSView {
         }
 
         if reminder.isCompleted {
-            let s = NSMutableAttributedString(string: reminder.title)
-            let r = NSRange(location: 0, length: reminder.title.utf16.count)
-            s.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: r)
-            s.addAttribute(.foregroundColor, value: kDim, range: r)
+            let s = NSMutableAttributedString(string: reminder.title, attributes: [
+                .font: dynamicFont(size: 13, weight: .medium),
+                .foregroundColor: kDim,
+                .strikethroughStyle: NSUnderlineStyle.single.rawValue
+            ])
             label.attributedStringValue = s
             layer?.borderWidth = 0.0
             layer?.borderColor = NSColor.clear.cgColor
@@ -219,14 +238,14 @@ class ReminderRowView: NSView {
             starBtn.attributedTitle = NSAttributedString(string: "★", attributes: [.font: dynamicFont(size: 12, weight: .bold), .foregroundColor: kDim.withAlphaComponent(0.4)])
             starBtn.alphaValue = 0.4
         } else if reminder.isStarred {
-            let starAmber = NSColor(hex: "#F59E0B")!
+            let starAmber = Self.starAmber
             label.stringValue = reminder.title
             label.textColor = starAmber
             label.font = dynamicFont(size: 13, weight: .bold)
             layer?.borderWidth = kBorderWidth + 0.5
             layer?.borderColor = starAmber.withAlphaComponent(0.6).cgColor
             starBtn.layer?.backgroundColor = starAmber.cgColor
-            starBtn.layer?.borderColor = NSColor(hex: "#D97706")!.cgColor
+            starBtn.layer?.borderColor = Self.starAmberBorder.cgColor
             starBtn.attributedTitle = NSAttributedString(string: "★", attributes: [.font: dynamicFont(size: 13, weight: .bold), .foregroundColor: NSColor.white])
             starBtn.alphaValue = 1.0
         } else {
@@ -246,9 +265,9 @@ class ReminderRowView: NSView {
         super.layout()
         let h = bounds.height, w = bounds.width
         check.frame   = NSRect(x: 10, y: (h - 18) / 2, width: 18, height: 18)
-        starBtn.frame = NSRect(x: w - 52, y: (h - 24) / 2, width: 24, height: 24)
-        del.frame     = NSRect(x: w - 24, y: (h - 18) / 2, width: 18, height: 18)
-        label.frame   = NSRect(x: 34, y: (h - 18) / 2, width: w - 90, height: 18)
+        starBtn.frame = NSRect(x: max(0, w - 52), y: (h - 24) / 2, width: 24, height: 24)
+        del.frame     = NSRect(x: max(0, w - 24), y: (h - 18) / 2, width: 18, height: 18)
+        label.frame   = NSRect(x: 34, y: (h - 18) / 2, width: max(0, w - 90), height: 18)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -271,10 +290,11 @@ class ReminderRowView: NSView {
             ctx.duration = 0.10
             del.animator().alphaValue = 0
             if !reminder.isStarred && !reminder.isCompleted {
-                starBtn.animator().alphaValue = 0.5
+                starBtn.animator().alphaValue = 0.6
             }
             if !reminder.isStarred {
                 layer?.borderWidth = 0.0
+                layer?.borderColor = NSColor.clear.cgColor
             }
             layer?.backgroundColor = kSurface.cgColor
         }
@@ -291,6 +311,7 @@ class ReminderRowView: NSView {
         let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         tf.stringValue = reminder.title
         alert.accessoryView = tf
+        alert.window.initialFirstResponder = tf
         alert.beginSheetModal(for: window) { [weak self] r in
             guard let self = self else { return }
             if r == .alertFirstButtonReturn {
@@ -298,7 +319,7 @@ class ReminderRowView: NSView {
                 if !t.isEmpty { self.onEdit?(self.reminder.id, t) }
             }
         }
-        DispatchQueue.main.async { tf.becomeFirstResponder() }
+        DispatchQueue.main.async { alert.window.makeFirstResponder(tf) }
     }
 }
 
@@ -359,16 +380,17 @@ class AddPanel: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        titleField.frame = NSRect(x: 14, y: h - 54, width: w - 28, height: 34)
-        cancelBtn.frame  = NSRect(x: 14, y: 14, width: (w - 36) / 2, height: 32)
-        addBtn.frame     = NSRect(x: 22 + (w - 36) / 2, y: 14, width: (w - 36) / 2, height: 32)
+        let btnW = max(0, (w - 36) / 2)
+        titleField.frame = NSRect(x: 14, y: h - 54, width: max(0, w - 28), height: 34)
+        cancelBtn.frame  = NSRect(x: 14, y: 14, width: btnW, height: 32)
+        addBtn.frame     = NSRect(x: 22 + btnW, y: 14, width: btnW, height: 32)
     }
 
     func focusField() {
         titleField.layer?.borderColor = kBorder.cgColor
         titleField.layer?.borderWidth = kBorderWidth
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isHidden else { return }
             self.window?.makeKey()
             self.window?.makeFirstResponder(self.titleField)
         }
@@ -410,15 +432,18 @@ class PhoneQRPanel: NSView {
     private let copyBtn    = NSButton()
     private let closeBtn   = NSButton()
     private var currentUrl = "http://127.0.0.1:4321/"
+    private var copyResetWorkItem: DispatchWorkItem?
 
     override init(frame: NSRect) { super.init(frame: frame); build() }
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit { copyResetWorkItem?.cancel() }
 
     private func build() {
         wantsLayer = true
         titleLabel.stringValue = "MOBILE LIVE SYNC"
         titleLabel.alignment = .center
-        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.backgroundColor = .clear
+        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.drawsBackground = false; titleLabel.backgroundColor = .clear
         addSubview(titleLabel)
 
         qrView.wantsLayer = true
@@ -427,13 +452,13 @@ class PhoneQRPanel: NSView {
         addSubview(qrView)
 
         urlLabel.alignment = .center
-        urlLabel.isEditable = false; urlLabel.isBordered = false; urlLabel.backgroundColor = .clear
+        urlLabel.isEditable = false; urlLabel.isBordered = false; urlLabel.drawsBackground = false; urlLabel.backgroundColor = .clear
         addSubview(urlLabel)
 
         copyBtn.target = self; copyBtn.action = #selector(copyTapped); addSubview(copyBtn)
         closeBtn.target = self; closeBtn.action = #selector(closeTapped); addSubview(closeBtn)
 
-        refreshQR()
+        refreshTheme()
     }
 
     func styleBtn(_ b: NSButton, primary: Bool, title: String) {
@@ -446,7 +471,7 @@ class PhoneQRPanel: NSView {
         b.contentTintColor = primary ? (ThemeManager.shared.currentPreset == .glass || ThemeManager.shared.currentPreset == .childish ? .white : kSurface) : kText
     }
 
-    func refreshQR() {
+    func refreshTheme() {
         layer?.cornerRadius = kRadius
         layer?.backgroundColor = kBg.cgColor
         layer?.borderWidth = kBorderWidth + 1
@@ -460,43 +485,58 @@ class PhoneQRPanel: NSView {
         urlLabel.font = dynamicFont(size: 9, weight: .bold)
         styleBtn(copyBtn, primary: false, title: "Copy URL")
         styleBtn(closeBtn, primary: true, title: "Done")
+    }
 
+    func refreshQR() {
+        refreshTheme()
         currentUrl = TutuSyncServer.shared.pairingURL()
         let ip = TutuSyncServer.shared.getLanIP()
         urlLabel.stringValue = "http://\(ip):4321 (Token Protected)"
 
-        if let data = currentUrl.data(using: .utf8),
-           let filter = CIFilter(name: "CIQRCodeGenerator") {
-            filter.setValue(data, forKey: "inputMessage")
-            filter.setValue("M", forKey: "inputCorrectionLevel")
-            if let output = filter.outputImage {
-                let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-                let rep = NSCIImageRep(ciImage: scaled)
-                let img = NSImage(size: rep.size)
-                img.addRepresentation(rep)
-                qrView.image = img
+        autoreleasepool {
+            if let data = currentUrl.data(using: .utf8),
+               let filter = CIFilter(name: "CIQRCodeGenerator") {
+                filter.setValue(data, forKey: "inputMessage")
+                filter.setValue("M", forKey: "inputCorrectionLevel")
+                if let output = filter.outputImage {
+                    let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+                    let rep = NSCIImageRep(ciImage: scaled)
+                    let img = NSImage(size: rep.size)
+                    img.addRepresentation(rep)
+                    qrView.image = img
+                }
             }
         }
+    }
+
+    func clearQRImage() {
+        copyResetWorkItem?.cancel()
+        copyResetWorkItem = nil
+        qrView.image = nil
     }
 
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        titleLabel.frame = NSRect(x: 10, y: h - 26, width: w - 20, height: 18)
+        let btnW = max(0, (w - 32) / 2)
+        titleLabel.frame = NSRect(x: 10, y: h - 26, width: max(0, w - 20), height: 18)
         let qrSize: CGFloat = 148
         qrView.frame     = NSRect(x: (w - qrSize) / 2, y: h - 32 - qrSize, width: qrSize, height: qrSize)
-        urlLabel.frame   = NSRect(x: 8, y: 46, width: w - 16, height: 16)
-        copyBtn.frame    = NSRect(x: 12, y: 12, width: (w - 32) / 2, height: 28)
-        closeBtn.frame   = NSRect(x: 20 + (w - 32) / 2, y: 12, width: (w - 32) / 2, height: 28)
+        urlLabel.frame   = NSRect(x: 8, y: 46, width: max(0, w - 16), height: 16)
+        copyBtn.frame    = NSRect(x: 12, y: 12, width: btnW, height: 28)
+        closeBtn.frame   = NSRect(x: 20 + btnW, y: 12, width: btnW, height: 28)
     }
 
     @objc private func copyTapped() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(currentUrl, forType: .string)
         copyBtn.title = "Copied!"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        copyResetWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
             self?.copyBtn.title = "Copy URL"
         }
+        copyResetWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
     @objc private func closeTapped() { onClose?() }
@@ -504,9 +544,12 @@ class PhoneQRPanel: NSView {
 
 class TodoView: BaseWidgetView {
     private var rows: [UUID: ReminderRowView] = [:]
+    private var displayedIDs: [UUID] = []
     private var filterIdx = 0
     private var panelShown = false
     private var qrShown = false
+    private var needsReloadWhenVisible = true
+    private var needsThemeRefreshWhenVisible = false
 
     private let scroll       = NSScrollView()
     private let list         = NSView()
@@ -523,12 +566,63 @@ class TodoView: BaseWidgetView {
     init(frame: NSRect) {
         super.init(frame: frame, widgetKey: "reminders")
         build()
-        reload()
         NotificationCenter.default.addObserver(self, selector: #selector(onInMemoryTodoSync), name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(onExternalTodoSync), name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
         TutuSyncServer.shared.start()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWin = self.window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let win = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(onWindowOcclusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
+            }
+        }
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if (needsReloadWhenVisible || needsThemeRefreshWhenVisible) && window?.isVisible == true {
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
+            }
+        }
+    }
+
+    @objc private func onWindowOcclusionChanged() {
+        syncVisibilityState()
+    }
+
+    private func syncVisibilityState() {
+        guard let win = self.window else { return }
+        if win.isVisible {
+            if needsReloadWhenVisible || needsThemeRefreshWhenVisible {
+                reload(forceTheme: needsThemeRefreshWhenVisible)
+            }
+        } else {
+            if panelShown {
+                panelShown = false
+                window?.makeFirstResponder(nil)
+                panel.alphaValue = 0
+                panel.isHidden = true
+            }
+            if qrShown {
+                qrShown = false
+                qrPanel.alphaValue = 0
+                qrPanel.isHidden = true
+                qrPanel.clearQRImage()
+            }
+        }
+    }
 
     private func build() {
         let headerCell = CenteredTextFieldCell(textCell: "tututodo")
@@ -582,22 +676,22 @@ class TodoView: BaseWidgetView {
         let w = bounds.width, h = bounds.height
         header.frame    = NSRect(x: 14, y: h - 40, width: 88, height: 24)
         badge.frame     = NSRect(x: 106, y: h - 38, width: 26, height: 20)
-        addBtn.frame    = NSRect(x: w - 78, y: h - 40, width: 64, height: 24)
+        addBtn.frame    = NSRect(x: max(0, w - 78), y: h - 40, width: 64, height: 24)
 
-        let tabW = (w - 28) / 2
+        let tabW = max(0, (w - 28) / 2)
         activeTabBtn.frame = NSRect(x: 14, y: h - 72, width: tabW, height: 24)
         doneTabBtn.frame   = NSRect(x: 14 + tabW, y: h - 72, width: tabW, height: 24)
 
         clearBtn.frame  = NSRect(x: 14, y: 10, width: 82, height: 18)
-        syncBtn.frame   = NSRect(x: w - 84, y: 9, width: 70, height: 20)
-        scroll.frame    = NSRect(x: 10, y: 34, width: w - 20, height: h - 112)
-        panel.frame     = NSRect(x: 10, y: h / 2 - 78, width: w - 20, height: 156)
-        qrPanel.frame   = NSRect(x: 12, y: h / 2 - 125, width: w - 24, height: 250)
+        syncBtn.frame   = NSRect(x: max(0, w - 84), y: 9, width: 70, height: 20)
+        scroll.frame    = NSRect(x: 10, y: 34, width: max(0, w - 20), height: max(0, h - 112))
+        panel.frame     = NSRect(x: 10, y: h / 2 - 78, width: max(0, w - 20), height: 156)
+        qrPanel.frame   = NSRect(x: 12, y: h / 2 - 125, width: max(0, w - 24), height: 250)
         relayoutList()
     }
 
-    @objc func activeTabTapped() { filterIdx = 0; updateTabStyles(); reload() }
-    @objc func doneTabTapped()   { filterIdx = 1; updateTabStyles(); reload() }
+    @objc func activeTabTapped() { guard filterIdx != 0 else { return }; filterIdx = 0; updateTabStyles(); reload() }
+    @objc func doneTabTapped()   { guard filterIdx != 1 else { return }; filterIdx = 1; updateTabStyles(); reload() }
 
     private func updateTabStyles() {
         styleTabButton(activeTabBtn, title: "Active", isActive: filterIdx == 0)
@@ -625,13 +719,24 @@ class TodoView: BaseWidgetView {
         }
     }
 
-    func reload() {
+    func reload(forceTheme: Bool = false) {
+        if let win = self.window, !win.isVisible {
+            needsReloadWhenVisible = true
+            if forceTheme { needsThemeRefreshWhenVisible = true }
+            return
+        }
+        let applyThemeStyle = forceTheme || needsThemeRefreshWhenVisible
+        needsReloadWhenVisible = false
+        needsThemeRefreshWhenVisible = false
+
         let pending = ReminderStore.shared.items.filter { !$0.isCompleted }.count
-        badge.stringValue = "\(pending)"
+        let pendingText = "\(pending)"
+        if badge.stringValue != pendingText { badge.stringValue = pendingText }
         badge.isHidden = pending == 0
 
         let filterList = filtered()
-        let currentIDs = Set(filterList.map { $0.id })
+        displayedIDs = filterList.map(\.id)
+        let currentIDs = Set(displayedIDs)
         for (id, v) in rows where !currentIDs.contains(id) {
             v.removeFromSuperview()
             rows.removeValue(forKey: id)
@@ -639,7 +744,11 @@ class TodoView: BaseWidgetView {
 
         for r in filterList {
             if let existing = rows[r.id] {
-                existing.reminder = r
+                if existing.reminder != r {
+                    existing.reminder = r
+                } else if applyThemeStyle {
+                    existing.updateUI()
+                }
             } else {
                 let row = ReminderRowView(r)
                 row.onToggle     = { [weak self] id in self?.doToggle(id) }
@@ -654,15 +763,22 @@ class TodoView: BaseWidgetView {
     }
 
     private func relayoutList() {
-        let filterList = filtered()
-        let rowH: CGFloat = 34, gap: CGFloat = 4, totalH = CGFloat(filterList.count) * (rowH + gap)
+        let rowH: CGFloat = 34, gap: CGFloat = 4
+        let totalH = CGFloat(displayedIDs.count) * (rowH + gap)
         let w = scroll.bounds.width
-        list.frame = NSRect(x: 0, y: 0, width: w, height: max(totalH, scroll.bounds.height))
+        let listH = max(totalH, scroll.bounds.height)
+        let targetListFrame = NSRect(x: 0, y: 0, width: w, height: listH)
+        if list.frame != targetListFrame {
+            list.frame = targetListFrame
+        }
 
-        for (i, r) in filterList.enumerated() {
-            if let row = rows[r.id] {
-                let y = list.frame.height - CGFloat(i + 1) * (rowH + gap)
-                row.frame = NSRect(x: 0, y: y, width: w, height: rowH)
+        for (i, id) in displayedIDs.enumerated() {
+            if let row = rows[id] {
+                let y = listH - CGFloat(i + 1) * (rowH + gap)
+                let targetRowFrame = NSRect(x: 0, y: y, width: w, height: rowH)
+                if row.frame != targetRowFrame {
+                    row.frame = targetRowFrame
+                }
             }
         }
     }
@@ -680,6 +796,7 @@ class TodoView: BaseWidgetView {
     func hidePanel() {
         guard panelShown else { return }
         panelShown = false
+        window?.makeFirstResponder(nil)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15; panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
@@ -707,7 +824,9 @@ class TodoView: BaseWidgetView {
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15; qrPanel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            if self?.qrShown == false { self?.qrPanel.isHidden = true }
+            guard let self = self, !self.qrShown else { return }
+            self.qrPanel.isHidden = true
+            self.qrPanel.clearQRImage()
         })
     }
 
@@ -719,27 +838,41 @@ class TodoView: BaseWidgetView {
     @objc func clearDone() { ReminderStore.shared.clearCompleted(); reload() }
 
     @objc private func onInMemoryTodoSync() {
-        DispatchQueue.main.async { self.reload(); self.needsDisplay = true }
+        DispatchQueue.main.async { [weak self] in
+            self?.reload()
+        }
     }
 
     @objc private func onExternalTodoSync() {
-        DispatchQueue.main.async { ReminderStore.shared.load(); self.reload(); self.needsDisplay = true }
+        DispatchQueue.main.async { [weak self] in
+            ReminderStore.shared.load()
+            self?.reload()
+        }
     }
 
     override func applyTheme(preset: ThemePreset) {
+        badge.layer?.cornerRadius = kRadius / 2
         badge.layer?.backgroundColor = kSurface.cgColor
         badge.layer?.borderColor = kBorder.cgColor
         badge.layer?.borderWidth = kBorderWidth
+        addBtn.layer?.cornerRadius = kRadius / 2
         addBtn.layer?.backgroundColor = kAddBg.cgColor
         addBtn.layer?.borderColor = kBorder.cgColor
+        addBtn.layer?.borderWidth = kBorderWidth
         addBtn.contentTintColor = (preset == .glass || preset == .childish) ? .white : kSurface
+        syncBtn.layer?.cornerRadius = kRadius / 2
         syncBtn.layer?.backgroundColor = kSurface.cgColor
         syncBtn.layer?.borderColor = kBorder.cgColor
+        syncBtn.layer?.borderWidth = kBorderWidth
         syncBtn.contentTintColor = kText
         updateTabStyles()
         panel.refreshTheme()
-        qrPanel.refreshQR()
+        if qrShown {
+            qrPanel.refreshQR()
+        } else {
+            qrPanel.refreshTheme()
+        }
         updateThemeRecursively(preset: preset)
-        reload()
+        reload(forceTheme: true)
     }
 }

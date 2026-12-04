@@ -4,6 +4,7 @@
 
 import AppKit
 import Foundation
+import ImageIO
 import IOKit.ps
 
 // MARK: - Hardware Notch Geometry Detection
@@ -32,14 +33,15 @@ struct NotchGeometry {
     /// Generates an authentic BoringNotch silhouette with concave top ears that merge into the top screen bezel
     /// and convex rounded bottom corners. Constant segment count enables buttery CoreAnimation path morphing.
     static func makeNotchPath(in rect: CGRect, topEarRadius tR: CGFloat, bottomRadius bR: CGFloat) -> CGPath {
+        guard rect.width > 0, rect.height > 0 else { return CGMutablePath() }
         let path = CGMutablePath()
         let L = rect.minX
         let R = rect.maxX
         let B = rect.minY
         let T = rect.maxY
 
-        let safeTR = min(tR, rect.width * 0.2, rect.height * 0.45)
-        let safeBR = min(bR, (rect.width - 2 * safeTR) * 0.45, rect.height - safeTR)
+        let safeTR = max(0, min(tR, rect.width * 0.2, rect.height * 0.45))
+        let safeBR = max(0, min(bR, (rect.width - 2 * safeTR) * 0.45, rect.height - safeTR))
 
         // Start at top-left outer ear tip (flush with screen top edge)
         path.move(to: CGPoint(x: L, y: T))
@@ -62,78 +64,191 @@ struct NotchGeometry {
     }
 }
 
-// MARK: - Equalizer Bars (Themed)
-class NotchEqualizerView: NSView {
-    var isPlaying: Bool = false { didSet { isPlaying ? start() : stop() } }
-    var barColor: NSColor = .white { didSet { needsDisplay = true } }
-    private var barHeights: [CGFloat] = [0.35, 0.75, 0.50, 0.90]
+// MARK: - Equalizer Bars (GPU Layer-Backed, Zero Raster Backing Store)
+final class NotchEqualizerView: NSView {
+    var isPlaying: Bool = false {
+        didSet {
+            guard oldValue != isPlaying else { return }
+            isPlaying ? start() : stop()
+        }
+    }
+    var barColor: NSColor = .white {
+        didSet { updateBarColors() }
+    }
+
+    private let barLayers: [CALayer] = (0..<4).map { _ in
+        let bar = CALayer()
+        bar.cornerRadius = 1.2
+        return bar
+    }
+    private var barHeights: [CGFloat] = [0.22, 0.22, 0.22, 0.22]
     private var animTimer: Timer?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        for bar in barLayers {
+            bar.backgroundColor = barColor.cgColor
+            layer?.addSublayer(bar)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
 
     deinit { animTimer?.invalidate() }
 
-    private func start() {
-        guard animTimer == nil else { return }
-        animTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
-            self?.barHeights = (0..<4).map { _ in CGFloat.random(in: 0.22...1.0) }
-            self?.needsDisplay = true
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            animTimer?.invalidate()
+            animTimer = nil
+        } else if isPlaying && animTimer == nil {
+            start()
         }
+    }
+
+    override func layout() {
+        super.layout()
+        updateBarFrames()
+    }
+
+    private func start() {
+        guard animTimer == nil, window != nil else { return }
+        barHeights = [0.35, 0.75, 0.50, 0.90]
+        updateBarFrames()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.barHeights = (0..<4).map { _ in CGFloat.random(in: 0.22...1.0) }
+            self.updateBarFrames()
+        }
+        timer.tolerance = 0.04
+        animTimer = timer
     }
 
     private func stop() {
-        animTimer?.invalidate(); animTimer = nil
+        animTimer?.invalidate()
+        animTimer = nil
         barHeights = [0.22, 0.22, 0.22, 0.22]
-        needsDisplay = true
+        updateBarFrames()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let barCount = 4, gap: CGFloat = 2.0
-        let barW = (bounds.width - CGFloat(barCount - 1) * gap) / CGFloat(barCount)
+    private func updateBarColors() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let cg = barColor.cgColor
+        for bar in barLayers {
+            bar.backgroundColor = cg
+        }
+        CATransaction.commit()
+    }
+
+    private func updateBarFrames() {
+        let w = bounds.width
         let maxH = bounds.height
-        barColor.setFill()
+        guard w > 0, maxH > 0 else { return }
+        let barCount = barLayers.count
+        let gap: CGFloat = 2.0
+        let barW = max(1.0, (w - CGFloat(barCount - 1) * gap) / CGFloat(barCount))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for i in 0..<barCount {
             let h = max(2.5, maxH * barHeights[i])
-            let rect = CGRect(x: CGFloat(i) * (barW + gap), y: (maxH - h) / 2.0, width: barW, height: h)
-            NSBezierPath(roundedRect: rect, xRadius: 1.2, yRadius: 1.2).fill()
+            barLayers[i].frame = CGRect(
+                x: CGFloat(i) * (barW + gap),
+                y: (maxH - h) / 2.0,
+                width: barW,
+                height: h
+            )
         }
+        CATransaction.commit()
     }
 }
 
-// MARK: - Scrubbable Themed Progress Bar
-class NotchProgressView: NSView {
-    var progress: CGFloat = 0.0 { didSet { needsDisplay = true } }
-    var onSeek: ((CGFloat) -> Void)?
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let trackH: CGFloat = 5.0
-        let trackRect = NSRect(x: 0, y: (bounds.height - trackH) / 2, width: bounds.width, height: trackH)
-
-        kSurface.setFill()
-        NSBezierPath(rect: trackRect).fill()
-        kBorder.withAlphaComponent(0.55).setStroke()
-        let border = NSBezierPath(rect: trackRect)
-        border.lineWidth = 1.0
-        border.stroke()
-
-        let fillW = max(0, min(bounds.width * progress, bounds.width))
-        if fillW > 0 {
-            kAccent.setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: trackRect.minY, width: fillW, height: trackH)).fill()
+// MARK: - Scrubbable Themed Progress Bar (GPU Layer-Backed, Zero Raster Backing Store)
+final class NotchProgressView: NSView {
+    private var _progress: CGFloat = 0.0
+    var progress: CGFloat {
+        get { _progress }
+        set {
+            let clamped = max(0.0, min(1.0, newValue.isFinite ? newValue : 0.0))
+            guard abs(_progress - clamped) > 0.0005 else { return }
+            _progress = clamped
+            updateFillFrame()
         }
     }
+    private(set) var isScrubbing = false
+    var onScrub: ((CGFloat) -> Void)?
+    var onSeek: ((CGFloat) -> Void)?
 
-    private func seekFromEvent(_ event: NSEvent) {
+    private let trackLayer = CALayer()
+    private let fillLayer = CALayer()
+    private let trackHeight: CGFloat = 5.0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        trackLayer.borderWidth = 1.0
+        layer?.addSublayer(trackLayer)
+        layer?.addSublayer(fillLayer)
+        applyTheme()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func applyTheme() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.backgroundColor = kSurface.cgColor
+        trackLayer.borderColor = kBorder.withAlphaComponent(0.55).cgColor
+        fillLayer.backgroundColor = kAccent.cgColor
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let trackY = (bounds.height - trackHeight) / 2.0
+        trackLayer.frame = CGRect(x: 0, y: trackY, width: bounds.width, height: trackHeight)
+        let fillW = max(0, min(bounds.width * _progress, bounds.width))
+        fillLayer.frame = CGRect(x: 0, y: trackY, width: fillW, height: trackHeight)
+        CATransaction.commit()
+    }
+
+    private func updateFillFrame() {
+        guard bounds.width > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let trackY = (bounds.height - trackHeight) / 2.0
+        let fillW = max(0, min(bounds.width * _progress, bounds.width))
+        fillLayer.frame = CGRect(x: 0, y: trackY, width: fillW, height: trackHeight)
+        CATransaction.commit()
+    }
+
+    private func fractionFromEvent(_ event: NSEvent) -> CGFloat {
         let loc = convert(event.locationInWindow, from: nil)
-        let frac = max(0, min(1, loc.x / max(1, bounds.width)))
-        progress = frac
-        onSeek?(frac)
+        return max(0, min(1, loc.x / max(1, bounds.width)))
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func mouseDown(with event: NSEvent) { seekFromEvent(event) }
-    override func mouseDragged(with event: NSEvent) { seekFromEvent(event) }
+    override func mouseDown(with event: NSEvent) {
+        isScrubbing = true
+        let frac = fractionFromEvent(event)
+        progress = frac
+        onScrub?(frac)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let frac = fractionFromEvent(event)
+        progress = frac
+        onScrub?(frac)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let frac = fractionFromEvent(event)
+        progress = frac
+        isScrubbing = false
+        onSeek?(frac)
+    }
 }
 
 // MARK: - Shelf File Card (Drag Out / Click to Open / Remove)
@@ -154,30 +269,73 @@ final class ShelfItemView: NSView, NSDraggingSource {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    private static func makeCompactFileIcon(forPath path: String, pointSize: CGFloat = 34) -> NSImage {
+        autoreleasepool {
+            let raw = NSWorkspace.shared.icon(forFile: path)
+            let targetPt = NSSize(width: pointSize, height: pointSize)
+            let px = Int(ceil(pointSize * 2.0))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: px,
+                pixelsHigh: px,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else {
+                raw.size = targetPt
+                return raw
+            }
+            rep.size = targetPt
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                ctx.imageInterpolation = .high
+                raw.draw(in: NSRect(origin: .zero, size: targetPt), from: .zero, operation: .copy, fraction: 1.0)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            let img = NSImage(size: targetPt)
+            img.addRepresentation(rep)
+            return img
+        }
+    }
+
     private func build() {
         wantsLayer = true
-        layer?.backgroundColor = kSurface.cgColor
-        layer?.borderColor = kBorder.cgColor
-        layer?.borderWidth = kBorderWidth
 
-        iconView.image = NSWorkspace.shared.icon(forFile: fileURL.path)
+        iconView.image = Self.makeCompactFileIcon(forPath: fileURL.path)
         iconView.imageScaling = .scaleProportionallyUpOrDown
         addSubview(iconView)
 
         nameLabel.stringValue = fileURL.lastPathComponent
-        nameLabel.font = dynamicFont(size: 9.5, weight: .bold)
-        nameLabel.textColor = kText
         nameLabel.alignment = .center
         nameLabel.lineBreakMode = .byTruncatingMiddle
-        nameLabel.isEditable = false; nameLabel.isBordered = false; nameLabel.backgroundColor = .clear
+        nameLabel.isEditable = false
+        nameLabel.isBordered = false
+        nameLabel.backgroundColor = .clear
         addSubview(nameLabel)
 
         removeBtn.title = "✕"
-        removeBtn.font = dynamicFont(size: 8.5, weight: .bold)
         removeBtn.isBordered = false
-        removeBtn.contentTintColor = kDim
-        removeBtn.target = self; removeBtn.action = #selector(removeTapped)
+        removeBtn.refusesFirstResponder = true
+        removeBtn.target = self
+        removeBtn.action = #selector(removeTapped)
         addSubview(removeBtn)
+
+        applyTheme()
+    }
+
+    func applyTheme() {
+        layer?.backgroundColor = kSurface.cgColor
+        layer?.borderColor = kBorder.cgColor
+        layer?.borderWidth = kBorderWidth
+        nameLabel.font = dynamicFont(size: 9.5, weight: .bold)
+        nameLabel.textColor = kText
+        removeBtn.font = dynamicFont(size: 8.5, weight: .bold)
+        removeBtn.contentTintColor = kDim
     }
 
     override func layout() {
@@ -204,7 +362,7 @@ final class ShelfItemView: NSView, NSDraggingSource {
         didStartDrag = true
 
         let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
-        let icon = NSWorkspace.shared.icon(forFile: fileURL.path)
+        let icon = iconView.image ?? NSWorkspace.shared.icon(forFile: fileURL.path)
         item.setDraggingFrame(NSRect(x: pt.x - 20, y: pt.y - 20, width: 40, height: 40), contents: icon)
         beginDraggingSession(with: [item], event: event, source: self)
     }
@@ -242,10 +400,62 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         case idle          // Exact physical notch size (invisible blend when no music)
         case liveActivity  // Physical notch + Left Album Art & Right Live Equalizer wings
         case sneak         // Brief track-change banner peek
-        case open          // Full expanded CustomER-themed panel (Home & Shelf tabs)
+        case open          // Full expanded CustomER-themed panel (Home, Pomo & Shelf tabs)
     }
 
     private enum NotchTab { case home, pomo, shelf }
+
+    private struct ThemeSignature: Equatable {
+        let preset: ThemePreset
+        let bgHex: String
+        let textHex: String
+        let accentHex: String
+        let fontName: String?
+
+        static func current() -> ThemeSignature {
+            let tm = ThemeManager.shared
+            return ThemeSignature(
+                preset: tm.currentPreset,
+                bgHex: tm.currentBgColor.toHex(),
+                textHex: tm.currentTextColor.toHex(),
+                accentHex: tm.currentAccentColor.toHex(),
+                fontName: tm.customFontName
+            )
+        }
+    }
+
+    private struct GlanceSignature: Equatable {
+        struct TaskRow: Equatable {
+            let id: UUID
+            let title: String
+            let isStarred: Bool
+        }
+        let timeString: String
+        let rows: [TaskRow]
+        let activeCount: Int
+        let eventsLine: String
+        let theme: ThemeSignature
+        let containerWidth: Int
+        let containerHeight: Int
+    }
+
+    private static let pomoFocusDefaultsKey = "pomo_focus_duration_sec"
+    private static let pomoFontLarge = NSFont.monospacedDigitSystemFont(ofSize: 36, weight: .bold)
+    private static let pomoFontCompact = NSFont.monospacedDigitSystemFont(ofSize: 31, weight: .bold)
+    private static let starTaskColor = NSColor(hex: "#F59E0B")
+    private static let chargingBorderColor = NSColor(hex: "#10B981")
+    private static let prevSymbol = makeMediaSymbol("backward.end.fill", description: "Previous track")
+    private static let playSymbol = makeMediaSymbol("play.fill", description: "Play")
+    private static let pauseSymbol = makeMediaSymbol("pause.fill", description: "Pause")
+    private static let nextSymbol = makeMediaSymbol("forward.end.fill", description: "Next track")
+
+    private static func makeMediaSymbol(_ name: String, description: String) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: description)?
+            .withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        return img
+    }
 
     private var state: NotchState = .idle
     private var activeTab: NotchTab = .home
@@ -275,6 +485,12 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     private let compactPomoTag = NSTextField()
     private let compactPomoTime = NSTextField()
     private let sneakLabel = NSTextField()
+
+    // Lazy-built flags for expanded UI sections (saves ~43 views/layers while collapsed at startup)
+    private var headerBuilt = false
+    private var homeBuilt = false
+    private var pomoBuilt = false
+    private var shelfBuilt = false
 
     // Expanded header (flanking physical camera cap)
     private let headerContainer = FirstMouseContainerView()
@@ -306,6 +522,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     private let glanceDateLabel = NSTextField()
     private let glanceTasksContainer = NSView()
     private let glanceEventsLabel = NSTextField()
+    private var lastGlanceSignature: GlanceSignature?
 
     // Tab 2: Minimal Pomodoro Focus Timer
     private let pomoContainer = FirstMouseContainerView()
@@ -338,45 +555,59 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     private let clearShelfBtn = NSButton()
     private var shelfURLs: [URL] = []
 
-    // Media & hover state
+    // Media state
     private enum MediaSource { case none, spotify, appleMusic }
     private var mediaSource: MediaSource = .none
     private var isPlaying = false
     private var currentTrack = ""
     private var currentArtist = ""
     private var currentArtUrl = ""
+    private var currentTrackURI = ""
     private var currentPosition: Double = 0
     private var currentDuration: Double = 1
+    private var playbackAnchorPosition: Double = 0
+    private var playbackAnchorDate: Date = Date()
+    private var lastMediaSyncDate: Date = .distantPast
+    private var mediaQueryGen: Int = 0
+    private var cachedOpenArtImage: NSImage?
     private var artTask: URLSessionDataTask?
+    private var artSession: URLSession?
 
+    // Timers, work items, observers & transition state
     private var localTickTimer: Timer?
     private var openWatchdogTimer: Timer?
     private var resyncCounter = 0
     private var hoverCloseWorkItem: DispatchWorkItem?
     private var sneakDismissWorkItem: DispatchWorkItem?
+    private var delayedShrinkWorkItem: DispatchWorkItem?
+    private var appleMusicRefreshWorkItem: DispatchWorkItem?
+    private var mediaActionRefreshWorkItem: DispatchWorkItem?
     private var lastOpenedAt: Date = .distantPast
     private var currentTrackingArea: NSTrackingArea?
     private var currentNotchRect: NSRect = .zero
     private var powerRunLoopSource: CFRunLoopSource?
     private var globalClickMonitor: Any?
+    private weak var observedWindow: NSWindow?
     private var isTransitioningWindowFrame = false
     private var isAnimatingCollapse = false
     private var transitionGen: Int = 0
     private var lastLaidOutSize: NSSize = .zero
+    private var lastAppliedThemeSignature: ThemeSignature?
+    private var lastBatteryCharging: Bool = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let savedFocusSec = UserDefaults.standard.integer(forKey: "pomo_focus_duration_sec")
+        let savedFocusSec = UserDefaults.standard.integer(forKey: Self.pomoFocusDefaultsKey)
         if savedFocusSec >= 60 && savedFocusSec <= 180 * 60 {
             pomoFocusDurationSec = savedFocusSec
             pomoDurationSec = savedFocusSec
             pomoRemainingSec = savedFocusSec
         }
-        build()
+        buildBase()
+        lastAppliedThemeSignature = ThemeSignature.current()
+        applyThemeColors()
         setupObservers()
         refreshMediaState()
-        updateBatteryBadge()
-        refreshGlancePanel()
         applyState(.idle, animated: false)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -386,10 +617,15 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         openWatchdogTimer?.invalidate()
         pomoTimer?.invalidate()
         artTask?.cancel()
+        artSession?.invalidateAndCancel()
         hoverCloseWorkItem?.cancel()
         sneakDismissWorkItem?.cancel()
+        delayedShrinkWorkItem?.cancel()
+        appleMusicRefreshWorkItem?.cancel()
+        mediaActionRefreshWorkItem?.cancel()
         if let src = powerRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopSourceInvalidate(src)
         }
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -399,8 +635,34 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    // MARK: - Build View Hierarchy
-    private func build() {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let oldWin = observedWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: oldWin)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+            observedWindow = nil
+        }
+        if let newWin = window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(onWindowDidResignKey),
+                name: NSWindow.didResignKeyNotification,
+                object: newWin
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(onWindowOcclusionChanged),
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: newWin
+            )
+            observedWindow = newWin
+        }
+        updateEqualizerAnimations()
+        updateLocalTicker()
+    }
+
+    // MARK: - Build Base & Lazy Expanded View Hierarchy
+    private func buildBase() {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         registerForDraggedTypes([.fileURL])
@@ -422,11 +684,6 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         contentHost.layer?.addSublayer(cameraCapLayer)
 
         buildCompactWings()
-        buildExpandedHeader()
-        buildHomeTab()
-        buildPomoTab()
-        buildShelfTab()
-        applyThemeColors()
     }
 
     private func buildCompactWings() {
@@ -445,113 +702,164 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         compactPomoTag.cell = tagCell
         compactPomoTag.font = dynamicFont(size: 9, weight: .bold)
         compactPomoTag.alignment = .center
-        compactPomoTag.isEditable = false; compactPomoTag.isBordered = false
-        compactPomoTag.drawsBackground = false; compactPomoTag.backgroundColor = .clear
+        compactPomoTag.isEditable = false
+        compactPomoTag.isBordered = false
+        compactPomoTag.drawsBackground = false
+        compactPomoTag.backgroundColor = .clear
         contentHost.addSubview(compactPomoTag)
 
-        let timeCell = CenteredTextFieldCell(textCell: "25:00")
+        let timeCell = CenteredTextFieldCell(textCell: formatPomoTime(pomoRemainingSec))
         timeCell.alignment = .center
         timeCell.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
         compactPomoTime.cell = timeCell
         compactPomoTime.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
         compactPomoTime.textColor = .white
         compactPomoTime.alignment = .center
-        compactPomoTime.isEditable = false; compactPomoTime.isBordered = false
-        compactPomoTime.drawsBackground = false; compactPomoTime.backgroundColor = .clear
+        compactPomoTime.isEditable = false
+        compactPomoTime.isBordered = false
+        compactPomoTime.drawsBackground = false
+        compactPomoTime.backgroundColor = .clear
         contentHost.addSubview(compactPomoTime)
 
         sneakLabel.font = dynamicFont(size: 10.5, weight: .bold)
         sneakLabel.textColor = .white
         sneakLabel.alignment = .center
         sneakLabel.lineBreakMode = .byTruncatingTail
-        sneakLabel.isEditable = false; sneakLabel.isBordered = false; sneakLabel.backgroundColor = .clear
+        sneakLabel.isEditable = false
+        sneakLabel.isBordered = false
+        sneakLabel.backgroundColor = .clear
         contentHost.addSubview(sneakLabel)
     }
 
-    private func buildExpandedHeader() {
+    private func ensureHeaderBuilt() {
+        guard !headerBuilt else { return }
+        headerBuilt = true
+        headerContainer.alphaValue = 0
+        headerContainer.isHidden = true
         contentHost.addSubview(headerContainer)
 
         setupTabBtn(homeTabBtn, title: "HOME", action: #selector(selectHomeTab))
-        setupTabBtn(pomoTabBtn, title: "POMO", action: #selector(selectPomoTab))
-        setupTabBtn(shelfTabBtn, title: "SHELF", action: #selector(selectShelfTab))
+        setupTabBtn(pomoTabBtn, title: pomoRunning ? formatPomoTime(pomoRemainingSec) : "POMO", action: #selector(selectPomoTab))
+        setupTabBtn(shelfTabBtn, title: shelfURLs.isEmpty ? "SHELF" : "SHELF (\(shelfURLs.count))", action: #selector(selectShelfTab))
 
         let batCell = CenteredTextFieldCell(textCell: "")
         batCell.alignment = .center
         batCell.font = dynamicFont(size: 9.5, weight: .bold)
         batteryBadge.cell = batCell
-        batteryBadge.isEditable = false; batteryBadge.isBordered = false
-        batteryBadge.drawsBackground = false; batteryBadge.backgroundColor = .clear
+        batteryBadge.isEditable = false
+        batteryBadge.isBordered = false
+        batteryBadge.drawsBackground = false
+        batteryBadge.backgroundColor = .clear
         batteryBadge.wantsLayer = true
         headerContainer.addSubview(batteryBadge)
 
-        pinBtn.title = "PIN"
+        pinBtn.title = isPinned ? "PIN*" : "PIN"
         pinBtn.font = dynamicFont(size: 9, weight: .bold)
-        pinBtn.isBordered = false; pinBtn.wantsLayer = true
-        pinBtn.target = self; pinBtn.action = #selector(togglePin)
+        pinBtn.isBordered = false
+        pinBtn.wantsLayer = true
+        pinBtn.refusesFirstResponder = true
+        pinBtn.target = self
+        pinBtn.action = #selector(togglePin)
         headerContainer.addSubview(pinBtn)
 
         themeBtn.title = "THEME"
         themeBtn.font = dynamicFont(size: 9, weight: .bold)
-        themeBtn.isBordered = false; themeBtn.wantsLayer = true
-        themeBtn.target = self; themeBtn.action = #selector(cycleThemePreset)
+        themeBtn.isBordered = false
+        themeBtn.wantsLayer = true
+        themeBtn.refusesFirstResponder = true
+        themeBtn.target = self
+        themeBtn.action = #selector(cycleThemePreset)
         headerContainer.addSubview(themeBtn)
+
+        applyHeaderThemeColors()
     }
 
     private func setupTabBtn(_ btn: NSButton, title: String, action: Selector) {
         btn.title = title
         btn.font = dynamicFont(size: 9.5, weight: .bold)
-        btn.isBordered = false; btn.wantsLayer = true
-        btn.target = self; btn.action = action
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.refusesFirstResponder = true
+        btn.target = self
+        btn.action = action
         headerContainer.addSubview(btn)
     }
 
-    private func buildHomeTab() {
+    private func ensureTabBuilt(_ tab: NotchTab) {
+        switch tab {
+        case .home:  ensureHomeTabBuilt()
+        case .pomo:  ensurePomoTabBuilt()
+        case .shelf: ensureShelfTabBuilt()
+        }
+    }
+
+    private func ensureHomeTabBuilt() {
+        guard !homeBuilt else { return }
+        homeBuilt = true
+        homeContainer.alphaValue = 0
+        homeContainer.isHidden = true
         contentHost.addSubview(homeContainer)
 
         // Left: Media Card
         mediaCard.wantsLayer = true
         homeContainer.addSubview(mediaCard)
 
-        artView.wantsLayer = true; artView.layer?.masksToBounds = true
+        artView.wantsLayer = true
+        artView.layer?.masksToBounds = true
         artView.imageScaling = .scaleAxesIndependently
+        artView.image = cachedOpenArtImage
         mediaCard.addSubview(artView)
 
-        playerSourceBadge.font = dynamicFont(size: 8.5, weight: .bold)
-        playerSourceBadge.isEditable = false; playerSourceBadge.isBordered = false; playerSourceBadge.backgroundColor = .clear
+        playerSourceBadge.isEditable = false
+        playerSourceBadge.isBordered = false
+        playerSourceBadge.backgroundColor = .clear
         mediaCard.addSubview(playerSourceBadge)
 
-        trackLabel.font = dynamicFont(size: 13, weight: .bold)
         trackLabel.lineBreakMode = .byTruncatingTail
-        trackLabel.isEditable = false; trackLabel.isBordered = false; trackLabel.backgroundColor = .clear
+        trackLabel.isEditable = false
+        trackLabel.isBordered = false
+        trackLabel.backgroundColor = .clear
         mediaCard.addSubview(trackLabel)
 
-        artistLabel.font = dynamicFont(size: 10.5, weight: .medium)
         artistLabel.lineBreakMode = .byTruncatingTail
-        artistLabel.isEditable = false; artistLabel.isBordered = false; artistLabel.backgroundColor = .clear
+        artistLabel.isEditable = false
+        artistLabel.isBordered = false
+        artistLabel.backgroundColor = .clear
         mediaCard.addSubview(artistLabel)
 
-        progressBar.wantsLayer = true
-        progressBar.onSeek = { [weak self] frac in self?.seekTo(fraction: frac) }
+        progressBar.onScrub = { [weak self] frac in
+            guard let self = self else { return }
+            let previewSec = Double(frac) * self.currentDuration
+            self.currTimeLabel.stringValue = self.fmtTime(previewSec)
+        }
+        progressBar.onSeek = { [weak self] frac in
+            self?.seekTo(fraction: frac)
+        }
         mediaCard.addSubview(progressBar)
 
-        currTimeLabel.font = dynamicFont(size: 9, weight: .bold)
-        currTimeLabel.isEditable = false; currTimeLabel.isBordered = false; currTimeLabel.backgroundColor = .clear
+        currTimeLabel.isEditable = false
+        currTimeLabel.isBordered = false
+        currTimeLabel.backgroundColor = .clear
         mediaCard.addSubview(currTimeLabel)
 
-        durTimeLabel.font = dynamicFont(size: 9, weight: .bold); durTimeLabel.alignment = .right
-        durTimeLabel.isEditable = false; durTimeLabel.isBordered = false; durTimeLabel.backgroundColor = .clear
+        durTimeLabel.alignment = .right
+        durTimeLabel.isEditable = false
+        durTimeLabel.isBordered = false
+        durTimeLabel.backgroundColor = .clear
         mediaCard.addSubview(durTimeLabel)
 
-        setupMediaBtn(prevBtn, title: "⏮", action: #selector(onPrev))
-        setupMediaBtn(playBtn, title: "▶", action: #selector(onPlayPause))
-        setupMediaBtn(nextBtn, title: "⏭", action: #selector(onNext))
+        setupMediaBtn(prevBtn, symbol: Self.prevSymbol, fallbackTitle: "|<", action: #selector(onPrev))
+        setupMediaBtn(playBtn, symbol: isPlaying ? Self.pauseSymbol : Self.playSymbol, fallbackTitle: isPlaying ? "||" : ">", action: #selector(onPlayPause))
+        setupMediaBtn(nextBtn, symbol: Self.nextSymbol, fallbackTitle: ">|", action: #selector(onNext))
 
         mediaCard.addSubview(openEqView)
 
         offlineLabel.stringValue = "No Media Playing\nPlay Spotify or Apple Music"
-        offlineLabel.font = dynamicFont(size: 11, weight: .bold); offlineLabel.alignment = .center
+        offlineLabel.alignment = .center
         offlineLabel.maximumNumberOfLines = 2
-        offlineLabel.isEditable = false; offlineLabel.isBordered = false; offlineLabel.backgroundColor = .clear
+        offlineLabel.isEditable = false
+        offlineLabel.isBordered = false
+        offlineLabel.backgroundColor = .clear
         mediaCard.addSubview(offlineLabel)
 
         // Right: CustomER Glance Card (Live Tasks + Calendar Count)
@@ -559,52 +867,86 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         homeContainer.addSubview(glanceCard)
 
         glanceHeaderLabel.stringValue = "TASKS"
-        glanceHeaderLabel.font = dynamicFont(size: 9.5, weight: .bold)
-        glanceHeaderLabel.isEditable = false; glanceHeaderLabel.isBordered = false; glanceHeaderLabel.backgroundColor = .clear
+        glanceHeaderLabel.isEditable = false
+        glanceHeaderLabel.isBordered = false
+        glanceHeaderLabel.backgroundColor = .clear
         glanceCard.addSubview(glanceHeaderLabel)
 
-        glanceDateLabel.font = dynamicFont(size: 9, weight: .bold); glanceDateLabel.alignment = .right
-        glanceDateLabel.isEditable = false; glanceDateLabel.isBordered = false; glanceDateLabel.backgroundColor = .clear
+        glanceDateLabel.alignment = .right
+        glanceDateLabel.isEditable = false
+        glanceDateLabel.isBordered = false
+        glanceDateLabel.backgroundColor = .clear
         glanceCard.addSubview(glanceDateLabel)
 
         glanceCard.addSubview(glanceTasksContainer)
 
-        glanceEventsLabel.font = dynamicFont(size: 9, weight: .bold)
-        glanceEventsLabel.isEditable = false; glanceEventsLabel.isBordered = false; glanceEventsLabel.backgroundColor = .clear
+        glanceEventsLabel.isEditable = false
+        glanceEventsLabel.isBordered = false
+        glanceEventsLabel.backgroundColor = .clear
         glanceCard.addSubview(glanceEventsLabel)
+
+        applyHomeThemeColors()
+        syncMediaViewsToCurrentState()
     }
 
-    private func setupMediaBtn(_ btn: NSButton, title: String, action: Selector) {
-        btn.title = title
-        btn.font = dynamicFont(size: 11.5, weight: .bold)
-        btn.isBordered = false; btn.wantsLayer = true
-        btn.target = self; btn.action = action
+    private func setupMediaBtn(_ btn: NSButton, symbol: NSImage?, fallbackTitle: String, action: Selector) {
+        if let symbol = symbol {
+            btn.image = symbol
+            btn.imagePosition = .imageOnly
+            btn.title = ""
+        } else {
+            btn.title = fallbackTitle
+            btn.imagePosition = .noImage
+        }
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.refusesFirstResponder = true
+        btn.target = self
+        btn.action = action
         mediaCard.addSubview(btn)
     }
 
-    private func buildPomoTab() {
+    private func updatePlayButtonGlyph(playing: Bool) {
+        if let symbol = playing ? Self.pauseSymbol : Self.playSymbol {
+            playBtn.image = symbol
+            playBtn.imagePosition = .imageOnly
+            playBtn.title = ""
+        } else {
+            playBtn.title = playing ? "||" : ">"
+            playBtn.imagePosition = .noImage
+        }
+    }
+
+    private func ensurePomoTabBuilt() {
+        guard !pomoBuilt else { return }
+        pomoBuilt = true
+        pomoContainer.alphaValue = 0
+        pomoContainer.isHidden = true
         contentHost.addSubview(pomoContainer)
 
         pomoCard.wantsLayer = true
         pomoContainer.addSubview(pomoCard)
 
-        pomoModeBtn.title = "FOCUS"
-        pomoModeBtn.font = dynamicFont(size: 9.5, weight: .bold)
+        pomoModeBtn.title = pomoIsBreak ? "BREAK" : "FOCUS"
         pomoModeBtn.alignment = .left
         pomoModeBtn.isBordered = false
         pomoModeBtn.wantsLayer = true
+        pomoModeBtn.refusesFirstResponder = true
         pomoModeBtn.target = self
         pomoModeBtn.action = #selector(togglePomoMode)
         pomoCard.addSubview(pomoModeBtn)
 
-        let timerCell = CenteredTextFieldCell(textCell: "25:00")
+        let initialTime = formatPomoTime(pomoRemainingSec)
+        let timerCell = CenteredTextFieldCell(textCell: initialTime)
         timerCell.alignment = .left
-        timerCell.font = NSFont.monospacedDigitSystemFont(ofSize: 36, weight: .bold)
+        timerCell.font = Self.pomoFontLarge
         pomoTimeLabel.cell = timerCell
-        pomoTimeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 36, weight: .bold)
+        pomoTimeLabel.font = Self.pomoFontLarge
         pomoTimeLabel.alignment = .left
-        pomoTimeLabel.isEditable = false; pomoTimeLabel.isBordered = false
-        pomoTimeLabel.drawsBackground = false; pomoTimeLabel.backgroundColor = .clear
+        pomoTimeLabel.isEditable = false
+        pomoTimeLabel.isBordered = false
+        pomoTimeLabel.drawsBackground = false
+        pomoTimeLabel.backgroundColor = .clear
         pomoCard.addSubview(pomoTimeLabel)
 
         pomoCustomField.isEditable = true
@@ -623,31 +965,40 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         setupPomoBtn(pomoPreset25Btn, title: "25m", fontSize: 10, action: #selector(selectPomo25))
         setupPomoBtn(pomoPreset50Btn, title: "50m", fontSize: 10, action: #selector(selectPomo50))
         setupPomoBtn(pomoPreset5Btn, title: "5m", fontSize: 10, action: #selector(selectPomo5))
-        setupPomoBtn(pomoStartBtn, title: "START", fontSize: 11, action: #selector(togglePomo))
+        setupPomoBtn(pomoStartBtn, title: pomoRunning ? "PAUSE" : "START", fontSize: 11, action: #selector(togglePomo))
         setupPomoBtn(pomoResetBtn, title: "RESET", fontSize: 10, action: #selector(resetPomo))
 
+        applyPomoThemeColors()
         updatePomoUI()
     }
 
     private func setupPomoBtn(_ btn: NSButton, title: String, fontSize: CGFloat, action: Selector) {
         btn.title = title
         btn.font = dynamicFont(size: fontSize, weight: .bold)
-        btn.isBordered = false; btn.wantsLayer = true
-        btn.target = self; btn.action = action
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.refusesFirstResponder = true
+        btn.target = self
+        btn.action = action
         pomoCard.addSubview(btn)
     }
 
-    private func buildShelfTab() {
+    private func ensureShelfTabBuilt() {
+        guard !shelfBuilt else { return }
+        shelfBuilt = true
+        shelfContainer.alphaValue = 0
+        shelfContainer.isHidden = true
         contentHost.addSubview(shelfContainer)
 
         shelfDropBox.wantsLayer = true
         shelfContainer.addSubview(shelfDropBox)
 
         shelfEmptyLabel.stringValue = "DROP FILES HERE TO STAGE OR AIRDROP\nDrag files out anytime into any app"
-        shelfEmptyLabel.font = dynamicFont(size: 10.5, weight: .bold)
         shelfEmptyLabel.alignment = .center
         shelfEmptyLabel.maximumNumberOfLines = 2
-        shelfEmptyLabel.isEditable = false; shelfEmptyLabel.isBordered = false; shelfEmptyLabel.backgroundColor = .clear
+        shelfEmptyLabel.isEditable = false
+        shelfEmptyLabel.isBordered = false
+        shelfEmptyLabel.backgroundColor = .clear
         shelfDropBox.addSubview(shelfEmptyLabel)
 
         shelfScroll.hasHorizontalScroller = true
@@ -657,16 +1008,23 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         shelfDropBox.addSubview(shelfScroll)
 
         airDropBtn.title = "AirDrop All"
-        airDropBtn.font = dynamicFont(size: 10, weight: .bold)
-        airDropBtn.isBordered = false; airDropBtn.wantsLayer = true
-        airDropBtn.target = self; airDropBtn.action = #selector(airDropShelvedFiles)
+        airDropBtn.isBordered = false
+        airDropBtn.wantsLayer = true
+        airDropBtn.refusesFirstResponder = true
+        airDropBtn.target = self
+        airDropBtn.action = #selector(airDropShelvedFiles)
         shelfContainer.addSubview(airDropBtn)
 
         clearShelfBtn.title = "Clear Shelf"
-        clearShelfBtn.font = dynamicFont(size: 10, weight: .bold)
-        clearShelfBtn.isBordered = false; clearShelfBtn.wantsLayer = true
-        clearShelfBtn.target = self; clearShelfBtn.action = #selector(clearShelf)
+        clearShelfBtn.isBordered = false
+        clearShelfBtn.wantsLayer = true
+        clearShelfBtn.refusesFirstResponder = true
+        clearShelfBtn.target = self
+        clearShelfBtn.action = #selector(clearShelf)
         shelfContainer.addSubview(clearShelfBtn)
+
+        applyShelfThemeColors()
+        rebuildShelfCards()
     }
 
     private var collapsedTargetState: NotchState {
@@ -687,7 +1045,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             return NSSize(width: liveW, height: ceil(hh))
         case .sneak:
             // Passive track/timer banner (ignoresMouseEvents = true while shown)
-            return NSSize(width: max(hw + 140, 340) + 4, height: hh + 30)
+            return NSSize(width: max(hw + 140, 340) + 4, height: ceil(hh) + 30)
         case .open:
             // Small outer margin so thick theme borders never clip on left/right/bottom
             return NSSize(width: openWidth + 4, height: openHeight + 4)
@@ -728,9 +1086,19 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     private func applyState(_ newState: NotchState, animated: Bool) {
-        if newState != .open && isEditingPomoTime {
+        hoverCloseWorkItem?.cancel()
+        hoverCloseWorkItem = nil
+        delayedShrinkWorkItem?.cancel()
+        delayedShrinkWorkItem = nil
+        if newState == .open {
+            sneakDismissWorkItem?.cancel()
+            sneakDismissWorkItem = nil
+            ensureHeaderBuilt()
+            ensureTabBuilt(activeTab)
+        } else if isEditingPomoTime {
             endPomoTimeEdit(commit: false)
         }
+
         let previousState = state
         state = newState
         if newState == .open && previousState != .open {
@@ -812,6 +1180,9 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             ? kBorder.cgColor
             : (newState == .idle ? NSColor.clear.cgColor : kAccent.withAlphaComponent(0.75).cgColor)
 
+        // Hide contentHost (and skip offscreen mask compositing) once settled in idle
+        contentHost.isHidden = (newState == .idle && !needsDelayedShrink)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // Keep a near-invisible alpha when settled in collapsed strip so WindowServer routes clicks cleanly,
@@ -877,15 +1248,47 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         lastLaidOutSize = bounds.size
         layoutSubviewsForCurrentState()
         updateTrackingRegion()
+        applySubviewVisibility(for: newState, animated: animated, generation: myGen)
 
-        let inCompactWing = (newState == .liveActivity || newState == .sneak)
+        if newState == .open {
+            if homeBuilt && activeTab == .home {
+                refreshGlancePanel()
+                syncMediaProgressFromAnchor()
+                if isPlaying && Date().timeIntervalSince(lastMediaSyncDate) > 25.0 {
+                    refreshActiveMediaSource()
+                }
+            }
+            updateBatteryBadge()
+            updateOpenWatchdogState()
+        } else {
+            stopOpenWatchdog()
+            if !needsDelayedShrink {
+                releaseCollapsedTransientViews()
+            }
+        }
+
+        updateEqualizerAnimations()
+        updateLocalTicker()
+
+        if needsDelayedShrink {
+            let shrinkWork = DispatchWorkItem { [weak self] in
+                guard let self = self, self.transitionGen == myGen, self.state == newState else { return }
+                self.shrinkWindowToSettledState()
+            }
+            delayedShrinkWorkItem = shrinkWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + shrinkDelay, execute: shrinkWork)
+        }
+    }
+
+    private func applySubviewVisibility(for targetState: NotchState, animated: Bool, generation myGen: Int) {
+        let inCompactWing = (targetState == .liveActivity || targetState == .sneak)
         let hasPlayingMedia = (mediaSource != .none && isPlaying)
         let showMediaArt = inCompactWing && hasPlayingMedia
         let showMediaEq  = inCompactWing && hasPlayingMedia && !pomoRunning
         let showPomoTag  = inCompactWing && pomoRunning && !hasPlayingMedia
         let showPomoTime = inCompactWing && pomoRunning
-        let showSneak = (newState == .sneak)
-        let showOpen  = (newState == .open)
+        let showSneak = (targetState == .sneak)
+        let showOpen  = (targetState == .open)
         let showHome  = showOpen && activeTab == .home
         let showPomo  = showOpen && activeTab == .pomo
         let showShelf = showOpen && activeTab == .shelf
@@ -896,10 +1299,10 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         if showPomoTag  { compactPomoTag.isHidden = false }
         if showPomoTime { compactPomoTime.isHidden = false }
         if showSneak    { sneakLabel.isHidden = false }
-        if showOpen     { headerContainer.isHidden = false }
-        if showHome     { homeContainer.isHidden = false }
-        if showPomo     { pomoContainer.isHidden = false }
-        if showShelf    { shelfContainer.isHidden = false }
+        if headerBuilt && showOpen  { headerContainer.isHidden = false }
+        if homeBuilt && showHome    { homeContainer.isHidden = false }
+        if pomoBuilt && showPomo    { pomoContainer.isHidden = false }
+        if shelfBuilt && showShelf  { shelfContainer.isHidden = false }
 
         if animated {
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -910,10 +1313,10 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
                 compactPomoTag.animator().alphaValue  = showPomoTag ? 1 : 0
                 compactPomoTime.animator().alphaValue = showPomoTime ? 1 : 0
                 sneakLabel.animator().alphaValue      = showSneak ? 1 : 0
-                headerContainer.animator().alphaValue = showOpen ? 1 : 0
-                homeContainer.animator().alphaValue   = showHome ? 1 : 0
-                pomoContainer.animator().alphaValue   = showPomo ? 1 : 0
-                shelfContainer.animator().alphaValue  = showShelf ? 1 : 0
+                if headerBuilt { headerContainer.animator().alphaValue = showOpen ? 1 : 0 }
+                if homeBuilt   { homeContainer.animator().alphaValue   = showHome ? 1 : 0 }
+                if pomoBuilt   { pomoContainer.animator().alphaValue   = showPomo ? 1 : 0 }
+                if shelfBuilt  { shelfContainer.animator().alphaValue  = showShelf ? 1 : 0 }
             }, completionHandler: { [weak self] in
                 guard let self = self, self.transitionGen == myGen else { return }
                 self.compactArtView.isHidden  = !showMediaArt
@@ -921,10 +1324,10 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
                 self.compactPomoTag.isHidden  = !showPomoTag
                 self.compactPomoTime.isHidden = !showPomoTime
                 self.sneakLabel.isHidden      = !showSneak
-                self.headerContainer.isHidden = !showOpen
-                self.homeContainer.isHidden   = !showHome
-                self.pomoContainer.isHidden   = !showPomo
-                self.shelfContainer.isHidden  = !showShelf
+                if self.headerBuilt { self.headerContainer.isHidden = !showOpen }
+                if self.homeBuilt   { self.homeContainer.isHidden   = !showHome }
+                if self.pomoBuilt   { self.pomoContainer.isHidden   = !showPomo }
+                if self.shelfBuilt  { self.shelfContainer.isHidden  = !showShelf }
             })
         } else {
             compactArtView.alphaValue  = showMediaArt ? 1 : 0
@@ -932,39 +1335,33 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             compactPomoTag.alphaValue  = showPomoTag ? 1 : 0
             compactPomoTime.alphaValue = showPomoTime ? 1 : 0
             sneakLabel.alphaValue      = showSneak ? 1 : 0
-            headerContainer.alphaValue = showOpen ? 1 : 0
-            homeContainer.alphaValue   = showHome ? 1 : 0
-            pomoContainer.alphaValue   = showPomo ? 1 : 0
-            shelfContainer.alphaValue  = showShelf ? 1 : 0
+            compactArtView.isHidden    = !showMediaArt
+            compactEqView.isHidden     = !showMediaEq
+            compactPomoTag.isHidden    = !showPomoTag
+            compactPomoTime.isHidden   = !showPomoTime
+            sneakLabel.isHidden        = !showSneak
 
-            compactArtView.isHidden  = !showMediaArt
-            compactEqView.isHidden   = !showMediaEq
-            compactPomoTag.isHidden  = !showPomoTag
-            compactPomoTime.isHidden = !showPomoTime
-            sneakLabel.isHidden      = !showSneak
-            headerContainer.isHidden = !showOpen
-            homeContainer.isHidden   = !showHome
-            pomoContainer.isHidden   = !showPomo
-            shelfContainer.isHidden  = !showShelf
-        }
-
-        if showOpen {
-            refreshGlancePanel()
-            updateBatteryBadge()
-            startOpenWatchdog()
-        } else {
-            stopOpenWatchdog()
-        }
-
-        if needsDelayedShrink {
-            DispatchQueue.main.asyncAfter(deadline: .now() + shrinkDelay) { [weak self] in
-                guard let self = self, self.transitionGen == myGen, self.state == newState else { return }
-                self.shrinkWindowToSettledState()
+            if headerBuilt {
+                headerContainer.alphaValue = showOpen ? 1 : 0
+                headerContainer.isHidden = !showOpen
+            }
+            if homeBuilt {
+                homeContainer.alphaValue = showHome ? 1 : 0
+                homeContainer.isHidden = !showHome
+            }
+            if pomoBuilt {
+                pomoContainer.alphaValue = showPomo ? 1 : 0
+                pomoContainer.isHidden = !showPomo
+            }
+            if shelfBuilt {
+                shelfContainer.alphaValue = showShelf ? 1 : 0
+                shelfContainer.isHidden = !showShelf
             }
         }
     }
 
     private func shrinkWindowToSettledState() {
+        delayedShrinkWorkItem = nil
         guard let w = window else {
             isAnimatingCollapse = false
             return
@@ -986,6 +1383,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             ? NSColor(white: 0, alpha: 0.004).cgColor
             : NSColor.clear.cgColor
         contentHost.frame = bounds
+        contentHost.isHidden = (state == .idle)
         let spec = rectForState(state)
         currentNotchRect = spec.rect
         let settledPath = NotchGeometry.makeNotchPath(in: spec.rect, topEarRadius: spec.topR, bottomRadius: spec.bottomR)
@@ -1006,22 +1404,59 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         CATransaction.commit()
         isAnimatingCollapse = false
         isTransitioningWindowFrame = false
+
+        releaseCollapsedTransientViews()
+        updateEqualizerAnimations()
+        updateLocalTicker()
+    }
+
+    private func releaseCollapsedTransientViews() {
+        guard state != .open, homeBuilt else { return }
+        if !glanceTasksContainer.subviews.isEmpty {
+            glanceTasksContainer.subviews.forEach { $0.removeFromSuperview() }
+            lastGlanceSignature = nil
+        }
+    }
+
+    private func updateOpenWatchdogState() {
+        if state == .open && !isPinned {
+            startOpenWatchdog()
+        } else {
+            stopOpenWatchdog()
+        }
     }
 
     private func startOpenWatchdog() {
         guard openWatchdogTimer == nil else { return }
-        openWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             guard let self = self, self.state == .open, !self.isPinned, !self.isDraggingFileOver,
                   !self.isEditingPomoTime, let w = self.window else { return }
             if !w.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) {
                 self.scheduleCollapse(delay: 0.12)
             }
         }
+        timer.tolerance = 0.1
+        openWatchdogTimer = timer
     }
 
     private func stopOpenWatchdog() {
         openWatchdogTimer?.invalidate()
         openWatchdogTimer = nil
+    }
+
+    private func updateEqualizerAnimations() {
+        let winVisible: Bool
+        if let w = window {
+            winVisible = w.isVisible && w.occlusionState.contains(.visible)
+        } else {
+            winVisible = false
+        }
+        let hasPlayingMedia = (mediaSource != .none && isPlaying)
+        let inCompactWing = (state == .liveActivity || state == .sneak)
+        compactEqView.isPlaying = winVisible && inCompactWing && hasPlayingMedia && !pomoRunning
+        if homeBuilt {
+            openEqView.isPlaying = winVisible && (state == .open) && activeTab == .home && hasPlayingMedia
+        }
     }
 
     private func layoutSubviewsForCurrentState() {
@@ -1042,44 +1477,69 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
         guard state == .open || bounds.height >= openHeight else { return }
 
-        // 2. Expanded panel bounds (inset past top concave ears)
+        let metrics = expandedLayoutMetrics()
+        if headerBuilt { layoutHeader(metrics) }
+        if homeBuilt   { layoutHomeTab(metrics) }
+        if pomoBuilt   { layoutPomoTab(metrics) }
+        if shelfBuilt  { layoutShelfTab(metrics) }
+    }
+
+    private struct ExpandedMetrics {
+        let topY: CGFloat
+        let innerX: CGFloat
+        let innerW: CGFloat
+        let headerH: CGFloat
+        let bodyY: CGFloat
+        let bodyH: CGFloat
+    }
+
+    private func expandedLayoutMetrics() -> ExpandedMetrics {
         let openSpec = rectForState(.open)
         let innerX = openSpec.rect.minX + 26
         let innerW = openSpec.rect.width - 52
         let openBottom = openSpec.rect.minY
+        let headerH: CGFloat = max(28, geometry.hardwareHeight)
+        let bodyY = openBottom + 14
+        let bodyH = openHeight - headerH - 24
+        return ExpandedMetrics(
+            topY: bounds.height,
+            innerX: innerX,
+            innerW: innerW,
+            headerH: headerH,
+            bodyY: bodyY,
+            bodyH: bodyH
+        )
+    }
 
-        // Top header bar sits left & right of the physical camera cap
-        let headerH: CGFloat = max(28, hh)
-        headerContainer.frame = NSRect(x: innerX, y: topY - headerH - 4, width: innerW, height: headerH)
-        let hBtnY: CGFloat = (headerH - 20) / 2
+    private func layoutHeader(_ m: ExpandedMetrics) {
+        headerContainer.frame = NSRect(x: m.innerX, y: m.topY - m.headerH - 4, width: m.innerW, height: m.headerH)
+        let hBtnY: CGFloat = (m.headerH - 20) / 2
         homeTabBtn.frame  = NSRect(x: 0, y: hBtnY, width: 46, height: 20)
         pomoTabBtn.frame  = NSRect(x: 50, y: hBtnY, width: 48, height: 20)
         shelfTabBtn.frame = NSRect(x: 102, y: hBtnY, width: 58, height: 20)
 
-        themeBtn.frame     = NSRect(x: innerW - 50, y: hBtnY, width: 50, height: 20)
-        pinBtn.frame       = NSRect(x: innerW - 90, y: hBtnY, width: 34, height: 20)
-        batteryBadge.frame = NSRect(x: innerW - 158, y: hBtnY, width: 62, height: 20)
+        themeBtn.frame     = NSRect(x: m.innerW - 50, y: hBtnY, width: 50, height: 20)
+        pinBtn.frame       = NSRect(x: m.innerW - 90, y: hBtnY, width: 34, height: 20)
+        batteryBadge.frame = NSRect(x: m.innerW - 158, y: hBtnY, width: 62, height: 20)
+    }
 
-        let bodyY = openBottom + 14
-        let bodyH = openHeight - headerH - 24
-
-        // 3. Home Tab (58% Media Player | 42% Tasks & Glance)
-        homeContainer.frame = NSRect(x: innerX, y: bodyY, width: innerW, height: bodyH)
+    private func layoutHomeTab(_ m: ExpandedMetrics) {
+        homeContainer.frame = NSRect(x: m.innerX, y: m.bodyY, width: m.innerW, height: m.bodyH)
         let gap: CGFloat = 10
-        let mediaW = floor(innerW * 0.57)
-        let glanceW = innerW - mediaW - gap
-        mediaCard.frame  = NSRect(x: 0, y: 0, width: mediaW, height: bodyH)
-        glanceCard.frame = NSRect(x: mediaW + gap, y: 0, width: glanceW, height: bodyH)
+        let mediaW = floor(m.innerW * 0.57)
+        let glanceW = m.innerW - mediaW - gap
+        mediaCard.frame  = NSRect(x: 0, y: 0, width: mediaW, height: m.bodyH)
+        glanceCard.frame = NSRect(x: mediaW + gap, y: 0, width: glanceW, height: m.bodyH)
 
         // Media card internal layout
-        let artSize: CGFloat = bodyH - 22
+        let artSize: CGFloat = m.bodyH - 22
         artView.frame = NSRect(x: 11, y: 11, width: artSize, height: artSize)
         let infoX = artSize + 21
         let infoW = mediaW - infoX - 11
-        playerSourceBadge.frame = NSRect(x: infoX, y: bodyH - 23, width: infoW - 30, height: 12)
-        openEqView.frame        = NSRect(x: mediaW - 34, y: bodyH - 23, width: 22, height: 12)
-        trackLabel.frame        = NSRect(x: infoX, y: bodyH - 44, width: infoW, height: 19)
-        artistLabel.frame       = NSRect(x: infoX, y: bodyH - 61, width: infoW, height: 15)
+        playerSourceBadge.frame = NSRect(x: infoX, y: m.bodyH - 23, width: infoW - 30, height: 12)
+        openEqView.frame        = NSRect(x: mediaW - 34, y: m.bodyH - 23, width: 22, height: 12)
+        trackLabel.frame        = NSRect(x: infoX, y: m.bodyH - 44, width: infoW, height: 19)
+        artistLabel.frame       = NSRect(x: infoX, y: m.bodyH - 61, width: infoW, height: 15)
         progressBar.frame       = NSRect(x: infoX, y: 48, width: infoW, height: 12)
         currTimeLabel.frame     = NSRect(x: infoX, y: 35, width: infoW / 2, height: 12)
         durTimeLabel.frame      = NSRect(x: infoX + infoW / 2, y: 35, width: infoW / 2, height: 12)
@@ -1087,27 +1547,28 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         prevBtn.frame = NSRect(x: infoX, y: 10, width: btnW, height: btnH)
         playBtn.frame = NSRect(x: infoX + btnW + btnGap, y: 10, width: btnW, height: btnH)
         nextBtn.frame = NSRect(x: infoX + (btnW + btnGap) * 2, y: 10, width: btnW, height: btnH)
-        offlineLabel.frame = NSRect(x: 10, y: (bodyH - 36) / 2, width: mediaW - 20, height: 36)
+        offlineLabel.frame = NSRect(x: 10, y: (m.bodyH - 36) / 2, width: mediaW - 20, height: 36)
 
         // Glance card internal layout
-        glanceHeaderLabel.frame    = NSRect(x: 10, y: bodyH - 22, width: 80, height: 14)
-        glanceDateLabel.frame      = NSRect(x: 84, y: bodyH - 22, width: glanceW - 94, height: 14)
-        glanceTasksContainer.frame = NSRect(x: 8, y: 24, width: glanceW - 16, height: bodyH - 50)
+        glanceHeaderLabel.frame    = NSRect(x: 10, y: m.bodyH - 22, width: 80, height: 14)
+        glanceDateLabel.frame      = NSRect(x: 84, y: m.bodyH - 22, width: glanceW - 94, height: 14)
+        glanceTasksContainer.frame = NSRect(x: 8, y: 24, width: glanceW - 16, height: m.bodyH - 50)
         glanceEventsLabel.frame    = NSRect(x: 10, y: 6, width: glanceW - 20, height: 14)
+    }
 
-        // 4. Pomodoro Tab layout
-        pomoContainer.frame = NSRect(x: innerX, y: bodyY, width: innerW, height: bodyH)
+    private func layoutPomoTab(_ m: ExpandedMetrics) {
+        pomoContainer.frame = NSRect(x: m.innerX, y: m.bodyY, width: m.innerW, height: m.bodyH)
         pomoCard.frame = pomoContainer.bounds
-        pomoModeBtn.frame = NSRect(x: 18, y: bodyH - 30, width: 100, height: 16)
-        let timeBoxH = bodyH - 54
+        pomoModeBtn.frame = NSRect(x: 18, y: m.bodyH - 30, width: 100, height: 16)
+        let timeBoxH = m.bodyH - 54
         pomoTimeLabel.frame = NSRect(x: 16, y: 20, width: 196, height: timeBoxH)
         let fieldH: CGFloat = 42
         pomoCustomField.frame = NSRect(x: 16, y: 20 + (timeBoxH - fieldH) / 2, width: 184, height: fieldH)
         let pRightX: CGFloat = 226
-        let pRightW = max(120, innerW - pRightX - 18)
+        let pRightW = max(120, m.innerW - pRightX - 18)
         let pGap: CGFloat = 8
         let presetW = (pRightW - pGap * 2) / 3
-        let presetY = bodyH - 52
+        let presetY = m.bodyH - 52
         pomoPreset25Btn.frame = NSRect(x: pRightX, y: presetY, width: presetW, height: 28)
         pomoPreset50Btn.frame = NSRect(x: pRightX + presetW + pGap, y: presetY, width: presetW, height: 28)
         pomoPreset5Btn.frame  = NSRect(x: pRightX + (presetW + pGap) * 2, y: presetY, width: presetW, height: 28)
@@ -1115,15 +1576,16 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         let resetW = pRightW - pGap - startW
         pomoStartBtn.frame = NSRect(x: pRightX, y: 22, width: startW, height: 34)
         pomoResetBtn.frame = NSRect(x: pRightX + startW + pGap, y: 22, width: resetW, height: 34)
+    }
 
-        // 5. Shelf Tab layout
-        shelfContainer.frame = NSRect(x: innerX, y: bodyY, width: innerW, height: bodyH)
+    private func layoutShelfTab(_ m: ExpandedMetrics) {
+        shelfContainer.frame  = NSRect(x: m.innerX, y: m.bodyY, width: m.innerW, height: m.bodyH)
         let actionW: CGFloat = 96
-        shelfDropBox.frame   = NSRect(x: 0, y: 0, width: innerW - actionW - 10, height: bodyH)
-        shelfEmptyLabel.frame = NSRect(x: 10, y: (bodyH - 34) / 2, width: shelfDropBox.bounds.width - 20, height: 34)
-        shelfScroll.frame    = shelfDropBox.bounds.insetBy(dx: 6, dy: 6)
-        airDropBtn.frame     = NSRect(x: innerW - actionW, y: bodyH - 34, width: actionW, height: 28)
-        clearShelfBtn.frame  = NSRect(x: innerW - actionW, y: bodyH - 68, width: actionW, height: 26)
+        shelfDropBox.frame    = NSRect(x: 0, y: 0, width: m.innerW - actionW - 10, height: m.bodyH)
+        shelfEmptyLabel.frame = NSRect(x: 10, y: (m.bodyH - 34) / 2, width: shelfDropBox.bounds.width - 20, height: 34)
+        shelfScroll.frame     = shelfDropBox.bounds.insetBy(dx: 6, dy: 6)
+        airDropBtn.frame      = NSRect(x: m.innerW - actionW, y: m.bodyH - 34, width: actionW, height: 28)
+        clearShelfBtn.frame   = NSRect(x: m.innerW - actionW, y: m.bodyH - 68, width: actionW, height: 26)
         layoutShelfItems()
     }
 
@@ -1136,9 +1598,13 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     // MARK: - Theme Integration (Live Sync with CustomER ThemeManager)
+    private var onAccentColor: NSColor {
+        let p = ThemeManager.shared.currentPreset
+        return (p == .glass || p == .childish) ? .white : kSurface
+    }
+
     private func applyThemeColors() {
         let p = ThemeManager.shared.currentPreset
-        let onAccent: NSColor = (p == .glass || p == .childish) ? .white : kSurface
 
         if state == .open {
             shapeLayer.fillColor = kBg.cgColor
@@ -1149,53 +1615,61 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
 
         compactEqView.barColor = (p == .minimal) ? kBg : kAccent
-        openEqView.barColor = kAccent
         compactPomoTag.textColor = kAccent
+        compactPomoTag.font = dynamicFont(size: 9, weight: .bold)
+        (compactPomoTag.cell as? CenteredTextFieldCell)?.font = compactPomoTag.font
         compactPomoTime.textColor = .white
+        sneakLabel.font = dynamicFont(size: 10.5, weight: .bold)
 
-        // Header buttons
+        if headerBuilt { applyHeaderThemeColors() }
+        if homeBuilt   { applyHomeThemeColors() }
+        if pomoBuilt   { applyPomoThemeColors() }
+        if shelfBuilt  { applyShelfThemeColors() }
+
+        lastGlanceSignature = nil
+        if homeBuilt && state == .open && activeTab == .home {
+            refreshGlancePanel()
+        }
+    }
+
+    private func applyHeaderThemeColors() {
+        let onAccent = onAccentColor
+        updateHeaderTabStyles()
+        styleHeaderButton(themeBtn, active: false, onAccent: onAccent)
+
+        let batFont = dynamicFont(size: 9.5, weight: .bold)
+        batteryBadge.font = batFont
+        (batteryBadge.cell as? CenteredTextFieldCell)?.font = batFont
+        batteryBadge.textColor = kText
+        batteryBadge.layer?.backgroundColor = kSurface.cgColor
+        batteryBadge.layer?.borderWidth = kBorderWidth
+        batteryBadge.layer?.borderColor = lastBatteryCharging
+            ? (Self.chargingBorderColor ?? kBorder).cgColor
+            : kBorder.cgColor
+    }
+
+    private func updateHeaderTabStyles() {
+        guard headerBuilt else { return }
+        let onAccent = onAccentColor
         styleHeaderButton(homeTabBtn, active: activeTab == .home, onAccent: onAccent)
         styleHeaderButton(pomoTabBtn, active: activeTab == .pomo, onAccent: onAccent)
         styleHeaderButton(shelfTabBtn, active: activeTab == .shelf, onAccent: onAccent)
         styleHeaderButton(pinBtn, active: isPinned, onAccent: onAccent)
-        styleHeaderButton(themeBtn, active: false, onAccent: onAccent)
+    }
 
-        batteryBadge.font = dynamicFont(size: 9.5, weight: .bold)
-        batteryBadge.textColor = kText
-        batteryBadge.layer?.backgroundColor = kSurface.cgColor
-        batteryBadge.layer?.borderWidth = kBorderWidth
-        batteryBadge.layer?.borderColor = kBorder.cgColor
+    private func applyCardStyle(_ card: NSView) {
+        card.layer?.backgroundColor = kSurface.cgColor
+        card.layer?.borderWidth = kBorderWidth
+        card.layer?.borderColor = kBorder.cgColor
+        card.layer?.cornerRadius = kRadius / 2
+    }
 
-        // Cards
-        for card in [mediaCard, glanceCard, pomoCard, shelfDropBox] {
-            card.layer?.backgroundColor = kSurface.cgColor
-            card.layer?.borderWidth = kBorderWidth
-            card.layer?.borderColor = kBorder.cgColor
-            card.layer?.cornerRadius = kRadius / 2
-        }
+    private func applyHomeThemeColors() {
+        let onAccent = onAccentColor
+        applyCardStyle(mediaCard)
+        applyCardStyle(glanceCard)
 
-        // Pomodoro colors
-        pomoModeBtn.font = dynamicFont(size: 9.5, weight: .bold)
-        pomoModeBtn.contentTintColor = kAccent
-        pomoModeBtn.layer?.backgroundColor = NSColor.clear.cgColor
-        pomoTimeLabel.textColor = kText
-        pomoCustomField.textColor = kText
-        pomoCustomField.layer?.backgroundColor = kBg.cgColor
-        pomoCustomField.layer?.borderWidth = max(1.0, kBorderWidth)
-        pomoCustomField.layer?.borderColor = kAccent.cgColor
-        pomoCustomField.layer?.cornerRadius = kRadius / 2
-
-        styleHeaderButton(pomoPreset25Btn, active: !pomoIsBreak && pomoDurationSec == 25 * 60, onAccent: onAccent)
-        styleHeaderButton(pomoPreset50Btn, active: !pomoIsBreak && pomoDurationSec == 50 * 60, onAccent: onAccent)
-        styleHeaderButton(pomoPreset5Btn, active: pomoIsBreak && pomoDurationSec == 5 * 60, onAccent: onAccent)
-
-        pomoStartBtn.font = dynamicFont(size: 11, weight: .bold)
-        pomoStartBtn.layer?.borderWidth = kBorderWidth
-        pomoStartBtn.layer?.borderColor = kBorder.cgColor
-        pomoStartBtn.layer?.backgroundColor = kAccent.cgColor
-        pomoStartBtn.contentTintColor = onAccent
-        styleHeaderButton(pomoResetBtn, active: false, onAccent: onAccent)
-
+        openEqView.barColor = kAccent
         artView.layer?.borderWidth = kBorderWidth
         artView.layer?.borderColor = kBorder.cgColor
 
@@ -1212,8 +1686,9 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         offlineLabel.textColor = kDim
         offlineLabel.font = dynamicFont(size: 11, weight: .bold)
 
+        let mediaBtnFont = dynamicFont(size: 11.5, weight: .bold)
         for btn in [prevBtn, playBtn, nextBtn] {
-            btn.font = dynamicFont(size: 11.5, weight: .bold)
+            btn.font = mediaBtnFont
             btn.layer?.backgroundColor = kAccent.cgColor
             btn.layer?.borderWidth = kBorderWidth
             btn.layer?.borderColor = kBorder.cgColor
@@ -1226,6 +1701,49 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         glanceDateLabel.font = dynamicFont(size: 9, weight: .bold)
         glanceEventsLabel.textColor = kDim
         glanceEventsLabel.font = dynamicFont(size: 9, weight: .bold)
+
+        progressBar.applyTheme()
+    }
+
+    private func applyPomoThemeColors() {
+        let onAccent = onAccentColor
+        applyCardStyle(pomoCard)
+
+        pomoModeBtn.font = dynamicFont(size: 9.5, weight: .bold)
+        pomoModeBtn.contentTintColor = kAccent
+        pomoModeBtn.layer?.backgroundColor = NSColor.clear.cgColor
+        pomoTimeLabel.textColor = kText
+        pomoCustomField.textColor = kText
+        pomoCustomField.layer?.backgroundColor = kBg.cgColor
+        pomoCustomField.layer?.borderWidth = max(1.0, kBorderWidth)
+        pomoCustomField.layer?.borderColor = kAccent.cgColor
+        pomoCustomField.layer?.cornerRadius = kRadius / 2
+
+        updatePomoButtonStyles()
+
+        pomoStartBtn.font = dynamicFont(size: 11, weight: .bold)
+        pomoStartBtn.layer?.borderWidth = kBorderWidth
+        pomoStartBtn.layer?.borderColor = kBorder.cgColor
+        pomoStartBtn.layer?.backgroundColor = kAccent.cgColor
+        pomoStartBtn.contentTintColor = onAccent
+        styleHeaderButton(pomoResetBtn, active: false, onAccent: onAccent)
+    }
+
+    private func updatePomoButtonStyles() {
+        guard pomoBuilt else { return }
+        let onAccent = onAccentColor
+        styleHeaderButton(pomoPreset25Btn, active: !pomoIsBreak && pomoDurationSec == 25 * 60, onAccent: onAccent)
+        styleHeaderButton(pomoPreset50Btn, active: !pomoIsBreak && pomoDurationSec == 50 * 60, onAccent: onAccent)
+        styleHeaderButton(pomoPreset5Btn, active: pomoIsBreak && pomoDurationSec == 5 * 60, onAccent: onAccent)
+    }
+
+    private func applyShelfThemeColors() {
+        let onAccent = onAccentColor
+        applyCardStyle(shelfDropBox)
+        if isDraggingFileOver {
+            shelfDropBox.layer?.borderColor = kAccent.cgColor
+            shelfDropBox.layer?.borderWidth = 2.0
+        }
 
         shelfEmptyLabel.textColor = kDim
         shelfEmptyLabel.font = dynamicFont(size: 10.5, weight: .bold)
@@ -1242,9 +1760,9 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         clearShelfBtn.layer?.borderColor = kBorder.cgColor
         clearShelfBtn.contentTintColor = kText
 
-        progressBar.needsDisplay = true
-        refreshGlancePanel()
-        rebuildShelfCards()
+        for case let card as ShelfItemView in shelfContent.subviews {
+            card.applyTheme()
+        }
     }
 
     private func styleHeaderButton(_ btn: NSButton, active: Bool, onAccent: NSColor) {
@@ -1255,7 +1773,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         btn.contentTintColor = active ? onAccent : kText
     }
 
-    // MARK: - Hit Testing & Hover Mechanics (Click-Through Outside Active Notch)
+    // MARK: - Hit Testing & Collapse Mechanics (Click-Only Open, Click-Through Outside Active Notch)
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1273,12 +1791,24 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     private func updateTrackingRegion() {
+        // Only track mouse enter/exit while expanded; when collapsed, notch is click-only (zero hover wakeups)
+        guard state == .open else {
+            if let existing = currentTrackingArea {
+                removeTrackingArea(existing)
+                currentTrackingArea = nil
+            }
+            return
+        }
+        let trackRect = bounds.intersection(currentNotchRect.insetBy(dx: -4, dy: -2))
+        let resolvedRect = trackRect.isEmpty ? bounds : trackRect
+        if let existing = currentTrackingArea, existing.rect == resolvedRect {
+            return
+        }
         if let existing = currentTrackingArea {
             removeTrackingArea(existing)
         }
-        let trackRect = bounds.intersection(currentNotchRect.insetBy(dx: -4, dy: -2))
         let area = NSTrackingArea(
-            rect: trackRect.isEmpty ? bounds : trackRect,
+            rect: resolvedRect,
             options: [.mouseEnteredAndExited, .activeAlways],
             owner: self,
             userInfo: nil
@@ -1289,6 +1819,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     override func mouseEntered(with event: NSEvent) {
         hoverCloseWorkItem?.cancel()
+        hoverCloseWorkItem = nil
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1299,7 +1830,8 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     private func scheduleCollapse(delay: TimeInterval = 0.28) {
         hoverCloseWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isPinned, !self.isDraggingFileOver, !self.isEditingPomoTime else { return }
+            guard let self = self, self.state == .open,
+                  !self.isPinned, !self.isDraggingFileOver, !self.isEditingPomoTime else { return }
             self.applyState(self.collapsedTargetState, animated: true)
         }
         hoverCloseWorkItem = item
@@ -1308,12 +1840,13 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     override func mouseDown(with event: NSEvent) {
         sneakDismissWorkItem?.cancel()
+        sneakDismissWorkItem = nil
         if state != .open {
             applyState(.open, animated: true)
             return
         }
         let pt = convert(event.locationInWindow, from: nil)
-        if activeTab == .pomo {
+        if activeTab == .pomo && pomoBuilt {
             let ptInCard = pomoCard.convert(pt, from: self)
             if pomoTimeLabel.frame.contains(ptInCard) {
                 if isEditingPomoTime {
@@ -1324,12 +1857,16 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
                 return
             }
         }
-        let hit = super.hitTest(pt)
+        let hit = super.hitTest(convert(pt, to: superview))
         if hit is NSButton || hit is NSTextField || hit is NSTextView || hit is NotchProgressView || hit is ShelfItemView {
             super.mouseDown(with: event)
             return
         }
-        if !isPinned && !isEditingPomoTime && Date().timeIntervalSince(lastOpenedAt) > 0.25 {
+        if isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+            return
+        }
+        if !isPinned && Date().timeIntervalSince(lastOpenedAt) > 0.25 {
             applyState(collapsedTargetState, animated: true)
         }
     }
@@ -1339,17 +1876,23 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else {
             return []
         }
+        if isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+        }
         isDraggingFileOver = true
         hoverCloseWorkItem?.cancel()
+        hoverCloseWorkItem = nil
         activeTab = .shelf
-        applyThemeColors()
+        ensureHeaderBuilt()
+        ensureShelfTabBuilt()
+        updateHeaderTabStyles()
         if state != .open {
             applyState(.open, animated: true)
         } else {
-            homeContainer.isHidden = true
-            pomoContainer.isHidden = true
-            shelfContainer.isHidden = false
-            shelfContainer.alphaValue = 1
+            layoutShelfTab(expandedLayoutMetrics())
+            updateOpenTabVisibility()
+            updateEqualizerAnimations()
+            updateLocalTicker()
         }
         shelfDropBox.layer?.borderColor = kAccent.cgColor
         shelfDropBox.layer?.borderWidth = 2.0
@@ -1362,16 +1905,20 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         isDraggingFileOver = false
-        shelfDropBox.layer?.borderColor = kBorder.cgColor
-        shelfDropBox.layer?.borderWidth = kBorderWidth
+        if shelfBuilt {
+            shelfDropBox.layer?.borderColor = kBorder.cgColor
+            shelfDropBox.layer?.borderWidth = kBorderWidth
+        }
         scheduleCollapse(delay: 0.5)
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
         guard isDraggingFileOver else { return }
         isDraggingFileOver = false
-        shelfDropBox.layer?.borderColor = kBorder.cgColor
-        shelfDropBox.layer?.borderWidth = kBorderWidth
+        if shelfBuilt {
+            shelfDropBox.layer?.borderColor = kBorder.cgColor
+            shelfDropBox.layer?.borderWidth = kBorderWidth
+        }
         if state == .open && !isPinned {
             scheduleCollapse(delay: 0.4)
         }
@@ -1379,26 +1926,35 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         isDraggingFileOver = false
-        shelfDropBox.layer?.borderColor = kBorder.cgColor
-        shelfDropBox.layer?.borderWidth = kBorderWidth
+        if shelfBuilt {
+            shelfDropBox.layer?.borderColor = kBorder.cgColor
+            shelfDropBox.layer?.borderWidth = kBorderWidth
+        }
         guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               !urls.isEmpty else { return false }
 
         for u in urls where !shelfURLs.contains(u) {
             shelfURLs.append(u)
         }
-        shelfTabBtn.title = shelfURLs.isEmpty ? "SHELF" : "SHELF (\(shelfURLs.count))"
-        rebuildShelfCards()
+        if headerBuilt {
+            shelfTabBtn.title = shelfURLs.isEmpty ? "SHELF" : "SHELF (\(shelfURLs.count))"
+        }
+        if shelfBuilt {
+            rebuildShelfCards()
+        }
         return true
     }
 
     private func rebuildShelfCards() {
+        guard shelfBuilt else { return }
         shelfContent.subviews.forEach { $0.removeFromSuperview() }
         shelfEmptyLabel.isHidden = !shelfURLs.isEmpty
         shelfScroll.isHidden = shelfURLs.isEmpty
         airDropBtn.isEnabled = !shelfURLs.isEmpty
         clearShelfBtn.isEnabled = !shelfURLs.isEmpty
-        shelfTabBtn.title = shelfURLs.isEmpty ? "SHELF" : "SHELF (\(shelfURLs.count))"
+        if headerBuilt {
+            shelfTabBtn.title = shelfURLs.isEmpty ? "SHELF" : "SHELF (\(shelfURLs.count))"
+        }
 
         for u in shelfURLs {
             let card = ShelfItemView(url: u)
@@ -1412,6 +1968,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     private func layoutShelfItems() {
+        guard shelfBuilt else { return }
         let cardW: CGFloat = 78
         let cardH = max(72, shelfScroll.bounds.height - 6)
         let gap: CGFloat = 8
@@ -1423,9 +1980,10 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func airDropShelvedFiles() {
-        guard !shelfURLs.isEmpty,
+        let existing = shelfURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty,
               let service = NSSharingService(named: .sendViaAirDrop) else { return }
-        service.perform(withItems: shelfURLs)
+        service.perform(withItems: existing)
     }
 
     @objc private func clearShelf() {
@@ -1434,25 +1992,68 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     // MARK: - Header Actions & Pomodoro Timer
-    @objc private func selectHomeTab() {
-        endPomoTimeEdit(commit: false)
-        activeTab = .home
-        applyThemeColors()
-        applyState(.open, animated: false)
+    private func switchTab(to tab: NotchTab) {
+        if tab != .pomo && isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+        }
+        guard activeTab != tab || state != .open else { return }
+        activeTab = tab
+        ensureHeaderBuilt()
+        ensureTabBuilt(tab)
+        if state != .open {
+            applyState(.open, animated: true)
+            return
+        }
+        let m = expandedLayoutMetrics()
+        switch tab {
+        case .home:  layoutHomeTab(m)
+        case .pomo:  layoutPomoTab(m)
+        case .shelf: layoutShelfTab(m)
+        }
+        updateHeaderTabStyles()
+        updateOpenTabVisibility()
+        if tab == .home {
+            refreshGlancePanel()
+            syncMediaProgressFromAnchor()
+            if isPlaying && Date().timeIntervalSince(lastMediaSyncDate) > 25.0 {
+                refreshActiveMediaSource()
+            }
+        }
+        updateEqualizerAnimations()
+        updateLocalTicker()
     }
 
-    @objc private func selectPomoTab() {
-        activeTab = .pomo
-        applyThemeColors()
-        applyState(.open, animated: false)
+    private func updateOpenTabVisibility() {
+        guard state == .open else { return }
+        transitionGen += 1
+        if headerBuilt {
+            headerContainer.layer?.removeAnimation(forKey: "opacity")
+            headerContainer.alphaValue = 1
+            headerContainer.isHidden = false
+        }
+        if homeBuilt {
+            let show = (activeTab == .home)
+            homeContainer.layer?.removeAnimation(forKey: "opacity")
+            homeContainer.alphaValue = show ? 1 : 0
+            homeContainer.isHidden = !show
+        }
+        if pomoBuilt {
+            let show = (activeTab == .pomo)
+            pomoContainer.layer?.removeAnimation(forKey: "opacity")
+            pomoContainer.alphaValue = show ? 1 : 0
+            pomoContainer.isHidden = !show
+        }
+        if shelfBuilt {
+            let show = (activeTab == .shelf)
+            shelfContainer.layer?.removeAnimation(forKey: "opacity")
+            shelfContainer.alphaValue = show ? 1 : 0
+            shelfContainer.isHidden = !show
+        }
     }
 
-    @objc private func selectShelfTab() {
-        endPomoTimeEdit(commit: false)
-        activeTab = .shelf
-        applyThemeColors()
-        applyState(.open, animated: false)
-    }
+    @objc private func selectHomeTab()  { switchTab(to: .home) }
+    @objc private func selectPomoTab()  { switchTab(to: .pomo) }
+    @objc private func selectShelfTab() { switchTab(to: .shelf) }
 
     @objc private func togglePomoMode() {
         pomoIsBreak.toggle()
@@ -1460,7 +2061,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             saveFocusDurationPreference(pomoDurationSec)
         }
         updatePomoUI()
-        applyThemeColors()
+        updatePomoButtonStyles()
     }
 
     @objc private func selectPomo25() { setPomoPreset(minutes: 25, isBreak: false) }
@@ -1470,7 +2071,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     private func saveFocusDurationPreference(_ sec: Int) {
         let clamped = max(60, min(180 * 60, sec))
         pomoFocusDurationSec = clamped
-        UserDefaults.standard.set(clamped, forKey: "pomo_focus_duration_sec")
+        UserDefaults.standard.set(clamped, forKey: Self.pomoFocusDefaultsKey)
     }
 
     private func setPomoPreset(minutes: Int, isBreak: Bool) {
@@ -1486,13 +2087,14 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             saveFocusDurationPreference(pomoDurationSec)
         }
         updatePomoUI()
-        applyThemeColors()
+        updatePomoButtonStyles()
     }
 
     private func beginPomoTimeEdit() {
-        guard !isEditingPomoTime else { return }
+        guard pomoBuilt, !isEditingPomoTime else { return }
         isEditingPomoTime = true
         hoverCloseWorkItem?.cancel()
+        hoverCloseWorkItem = nil
 
         let baseSec = pomoRunning ? pomoRemainingSec : pomoDurationSec
         if baseSec % 60 == 0 {
@@ -1511,12 +2113,16 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             notchWin.makeFirstResponder(pomoCustomField)
         }
         pomoCustomField.currentEditor()?.selectAll(nil)
-        applyThemeColors()
     }
 
     private func endPomoTimeEdit(commit: Bool) {
-        guard isEditingPomoTime else { return }
-        if commit, let sec = Self.parseCustomDurationSeconds(pomoCustomField.stringValue) {
+        guard isEditingPomoTime else {
+            if let notchWin = window as? NotchWidgetWindow, notchWin.allowKeyForInput {
+                notchWin.allowKeyForInput = false
+            }
+            return
+        }
+        if commit, pomoBuilt, let sec = Self.parseCustomDurationSeconds(pomoCustomField.stringValue) {
             pomoTimer?.invalidate()
             pomoTimer = nil
             pomoRunning = false
@@ -1529,15 +2135,17 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
 
         isEditingPomoTime = false
-        pomoCustomField.isHidden = true
-        pomoTimeLabel.isHidden = false
+        if pomoBuilt {
+            pomoCustomField.isHidden = true
+            pomoTimeLabel.isHidden = false
+        }
 
         if let notchWin = window as? NotchWidgetWindow {
             notchWin.makeFirstResponder(nil)
             notchWin.allowKeyForInput = false
         }
         updatePomoUI()
-        applyThemeColors()
+        updatePomoButtonStyles()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1552,6 +2160,11 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard isEditingPomoTime else { return }
+        endPomoTimeEdit(commit: false)
+    }
+
     static func parseCustomDurationSeconds(_ raw: String) -> Int? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
@@ -1562,14 +2175,20 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         if trimmed.contains(":") {
             let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
             if parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]), m >= 0, s >= 0, s < 60 {
-                let total = m * 60 + s
-                guard total > 0 else { return nil }
+                guard m > 0 || s > 0 else { return nil }
+                let (mSec, mOverflow) = m.multipliedReportingOverflow(by: 60)
+                if mOverflow { return maxSec }
+                let (total, addOverflow) = mSec.addingReportingOverflow(s)
+                if addOverflow { return maxSec }
                 return max(minSec, min(maxSec, total))
             }
             if parts.count == 3, let h = Int(parts[0]), let m = Int(parts[1]), let s = Int(parts[2]),
                h >= 0, m >= 0, m < 60, s >= 0, s < 60 {
-                let total = h * 3600 + m * 60 + s
-                guard total > 0 else { return nil }
+                guard h > 0 || m > 0 || s > 0 else { return nil }
+                let (hSec, hOverflow) = h.multipliedReportingOverflow(by: 3600)
+                if hOverflow { return maxSec }
+                let (total, addOverflow) = hSec.addingReportingOverflow(m * 60 + s)
+                if addOverflow { return maxSec }
                 return max(minSec, min(maxSec, total))
             }
             return nil
@@ -1584,7 +2203,8 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             for ch in compact {
                 if ch.isNumber || ch == "." {
                     numBuffer.append(ch)
-                } else if (ch == "h" || ch == "m" || ch == "s"), let val = Double(numBuffer), val >= 0 {
+                } else if (ch == "h" || ch == "m" || ch == "s"),
+                          let val = Double(numBuffer), val.isFinite, val >= 0 {
                     parsedAnyUnit = true
                     switch ch {
                     case "h": totalSeconds += val * 3600.0
@@ -1597,13 +2217,16 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
                     return nil
                 }
             }
-            if !numBuffer.isEmpty || !parsedAnyUnit || totalSeconds <= 0 { return nil }
-            return max(minSec, min(maxSec, Int(round(totalSeconds))))
+            if !numBuffer.isEmpty || !parsedAnyUnit || !totalSeconds.isFinite || totalSeconds <= 0 { return nil }
+            let clamped = min(Double(maxSec), max(Double(minSec), round(totalSeconds)))
+            return Int(clamped)
         }
 
-        if let mins = Double(trimmed), mins > 0 {
-            let total = Int(round(mins * 60.0))
-            return max(minSec, min(maxSec, total))
+        if let mins = Double(trimmed), mins.isFinite, mins > 0 {
+            let rawSec = mins * 60.0
+            guard rawSec.isFinite else { return maxSec }
+            let clamped = min(Double(maxSec), max(Double(minSec), round(rawSec)))
+            return Int(clamped)
         }
         return nil
     }
@@ -1625,9 +2248,11 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             pomoRunning = true
             pomoEndDate = Date().addingTimeInterval(TimeInterval(pomoRemainingSec))
             pomoTimer?.invalidate()
-            pomoTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.tickPomo()
             }
+            timer.tolerance = 0.1
+            pomoTimer = timer
         }
         updatePomoUI()
     }
@@ -1672,7 +2297,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
         let bannerText = wasBreak ? "BREAK DONE - READY TO FOCUS" : "FOCUS DONE - 5m BREAK READY"
         updatePomoUI()
-        applyThemeColors()
+        updatePomoButtonStyles()
 
         if state != .open {
             sneakLabel.stringValue = bannerText
@@ -1687,24 +2312,53 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func formatPomoTime(_ sec: Int) -> String {
+        String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+
     private func updatePomoUI() {
-        let formatted = String(format: "%02d:%02d", pomoRemainingSec / 60, pomoRemainingSec % 60)
-        let timerFontSize: CGFloat = (pomoRemainingSec >= 6000) ? 31.0 : 36.0
-        let timerFont = NSFont.monospacedDigitSystemFont(ofSize: timerFontSize, weight: .bold)
-        pomoTimeLabel.font = timerFont
-        (pomoTimeLabel.cell as? CenteredTextFieldCell)?.font = timerFont
-        pomoTimeLabel.stringValue = formatted
-        compactPomoTime.stringValue = formatted
-        pomoModeBtn.title = pomoIsBreak ? "BREAK" : "FOCUS"
-        compactPomoTag.stringValue = pomoIsBreak ? "BRK" : "FOC"
-        pomoStartBtn.title = pomoRunning ? "PAUSE" : "START"
-        pomoTabBtn.title = pomoRunning ? formatted : "POMO"
+        let formatted = formatPomoTime(pomoRemainingSec)
+        if compactPomoTime.stringValue != formatted {
+            compactPomoTime.stringValue = formatted
+        }
+        let compactTag = pomoIsBreak ? "BRK" : "FOC"
+        if compactPomoTag.stringValue != compactTag {
+            compactPomoTag.stringValue = compactTag
+        }
+
+        if headerBuilt {
+            let tabTitle = pomoRunning ? formatted : "POMO"
+            if pomoTabBtn.title != tabTitle {
+                pomoTabBtn.title = tabTitle
+            }
+        }
+
+        guard pomoBuilt else { return }
+        let timerFont = (pomoRemainingSec >= 6000) ? Self.pomoFontCompact : Self.pomoFontLarge
+        if pomoTimeLabel.font !== timerFont {
+            pomoTimeLabel.font = timerFont
+            (pomoTimeLabel.cell as? CenteredTextFieldCell)?.font = timerFont
+        }
+        if pomoTimeLabel.stringValue != formatted {
+            pomoTimeLabel.stringValue = formatted
+        }
+        let modeTitle = pomoIsBreak ? "BREAK" : "FOCUS"
+        if pomoModeBtn.title != modeTitle {
+            pomoModeBtn.title = modeTitle
+        }
+        let startTitle = pomoRunning ? "PAUSE" : "START"
+        if pomoStartBtn.title != startTitle {
+            pomoStartBtn.title = startTitle
+        }
     }
 
     @objc private func togglePin() {
         isPinned.toggle()
-        pinBtn.title = isPinned ? "PIN*" : "PIN"
-        applyThemeColors()
+        if headerBuilt {
+            pinBtn.title = isPinned ? "PIN*" : "PIN"
+            updateHeaderTabStyles()
+        }
+        updateOpenWatchdogState()
     }
 
     @objc private func cycleThemePreset() {
@@ -1713,75 +2367,107 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     // MARK: - Glance Panel (Live Tasks & Calendar Integration)
     private func refreshGlancePanel() {
-        let now = Date()
-        glanceDateLabel.stringValue = AppDateFormatters.timeHHmm.string(from: now)
+        guard homeBuilt, state == .open else { return }
 
-        glanceTasksContainer.subviews.forEach { $0.removeFromSuperview() }
+        let now = Date()
+        let timeStr = AppDateFormatters.timeHHmm.string(from: now)
         let activeTasks = ReminderStore.shared.items
             .filter { !$0.isCompleted }
             .sorted { a, b in (a.isStarred != b.isStarred) ? a.isStarred : (a.createdAt > b.createdAt) }
-
         let visibleTasks = Array(activeTasks.prefix(3))
+
+        let todayKey = HabitStore.currentCycleKey()
+        let todayEvents = CalendarEventStore.shared.events(for: todayKey)
+        let eventsLine: String
+        if let firstEv = todayEvents.first {
+            eventsLine = "• \(firstEv.title)" + (todayEvents.count > 1 ? " (+\(todayEvents.count - 1))" : "")
+        } else {
+            eventsLine = "\(activeTasks.count) active • \(AppDateFormatters.fullDate.string(from: now).prefix(14))"
+        }
+
         let w = max(120, glanceTasksContainer.bounds.width)
         let h = glanceTasksContainer.bounds.height
+        let sig = GlanceSignature(
+            timeString: timeStr,
+            rows: visibleTasks.map { GlanceSignature.TaskRow(id: $0.id, title: $0.title, isStarred: $0.isStarred) },
+            activeCount: activeTasks.count,
+            eventsLine: eventsLine,
+            theme: lastAppliedThemeSignature ?? ThemeSignature.current(),
+            containerWidth: Int(round(w)),
+            containerHeight: Int(round(h))
+        )
+        guard sig != lastGlanceSignature else { return }
+        lastGlanceSignature = sig
+
+        glanceDateLabel.stringValue = timeStr
+        glanceEventsLabel.stringValue = eventsLine
+        glanceTasksContainer.subviews.forEach { $0.removeFromSuperview() }
 
         if visibleTasks.isEmpty {
             let empty = NSTextField(labelWithString: "All tasks done!")
-            empty.font = dynamicFont(size: 10, weight: .medium); empty.textColor = kDim; empty.alignment = .center
+            empty.font = dynamicFont(size: 10, weight: .medium)
+            empty.textColor = kDim
+            empty.alignment = .center
             empty.frame = NSRect(x: 0, y: (h - 16) / 2, width: w, height: 16)
             glanceTasksContainer.addSubview(empty)
         } else {
             let rowH: CGFloat = 22
+            let boldFont = dynamicFont(size: 10.5, weight: .bold)
+            let medFont = dynamicFont(size: 10.5, weight: .medium)
+            let starFg = Self.starTaskColor ?? kAccent
             for (i, task) in visibleTasks.enumerated() {
                 let y = h - CGFloat(i + 1) * (rowH + 3)
                 let btn = NSButton(frame: NSRect(x: 0, y: y, width: w, height: rowH))
-                btn.isBordered = false; btn.alignment = .left
+                btn.isBordered = false
+                btn.alignment = .left
+                btn.refusesFirstResponder = true
                 let prefix = task.isStarred ? "★ " : "☐ "
                 btn.attributedTitle = NSAttributedString(string: prefix + task.title, attributes: [
-                    .font: dynamicFont(size: 10.5, weight: task.isStarred ? .bold : .medium),
-                    .foregroundColor: task.isStarred ? (NSColor(hex: "#F59E0B") ?? kAccent) : kText
+                    .font: task.isStarred ? boldFont : medFont,
+                    .foregroundColor: task.isStarred ? starFg : kText
                 ])
                 btn.lineBreakMode = .byTruncatingTail
-                btn.target = self; btn.action = #selector(completeTaskFromNotch(_:))
+                btn.target = self
+                btn.action = #selector(completeTaskFromNotch(_:))
                 btn.identifier = NSUserInterfaceItemIdentifier(task.id.uuidString)
                 glanceTasksContainer.addSubview(btn)
             }
-        }
-
-        let todayKey = HabitStore.currentCycleKey()
-        let todayEvents = CalendarEventStore.shared.events(for: todayKey)
-        if let firstEv = todayEvents.first {
-            glanceEventsLabel.stringValue = "• \(firstEv.title)" + (todayEvents.count > 1 ? " (+\(todayEvents.count - 1))" : "")
-        } else {
-            glanceEventsLabel.stringValue = "\(activeTasks.count) active • \(AppDateFormatters.fullDate.string(from: now).prefix(14))"
         }
     }
 
     @objc private func completeTaskFromNotch(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue, let id = UUID(uuidString: raw) else { return }
         ReminderStore.shared.toggle(id: id)
-        NotificationCenter.default.post(name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
         refreshGlancePanel()
+        NotificationCenter.default.post(name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
     }
 
     // MARK: - Live Battery Badge (Event-Driven IOKit)
     private func updateBatteryBadge() {
-        let snapshot = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-        let sources = IOPSCopyPowerSourcesList(snapshot).takeRetainedValue() as [CFTypeRef]
+        guard headerBuilt else { return }
         var pct = 100
         var charging = false
-        for src in sources {
-            if let info = IOPSGetPowerSourceDescription(snapshot, src).takeUnretainedValue() as? [String: Any] {
-                pct = info[kIOPSCurrentCapacityKey] as? Int ?? 100
-                charging = (info[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
-                break
+        if let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] {
+            for src in sources {
+                if let info = IOPSGetPowerSourceDescription(snapshot, src)?.takeUnretainedValue() as? [String: Any] {
+                    pct = info[kIOPSCurrentCapacityKey] as? Int ?? 100
+                    charging = (info[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
+                    break
+                }
             }
         }
-        batteryBadge.stringValue = charging ? "\(pct)% CHG" : "\(pct)%"
-        batteryBadge.layer?.borderColor = charging ? (NSColor(hex: "#10B981") ?? kBorder).cgColor : kBorder.cgColor
+        lastBatteryCharging = charging
+        let label = charging ? "\(pct)% CHG" : "\(pct)%"
+        if batteryBadge.stringValue != label {
+            batteryBadge.stringValue = label
+        }
+        batteryBadge.layer?.borderColor = charging
+            ? (Self.chargingBorderColor ?? kBorder).cgColor
+            : kBorder.cgColor
     }
 
-    // MARK: - Event-Driven Media Monitoring (Spotify + Apple Music, Zero Idle Polling)
+    // MARK: - Event-Driven Media & System Observers (Zero Idle Polling)
     private func setupObservers() {
         NotificationCenter.default.addObserver(self, selector: #selector(onThemeChanged), name: ThemeManager.notifName, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(onThemeChanged), name: ThemeManager.notifName, object: nil)
@@ -1796,7 +2482,10 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         if let src = IOPSNotificationCreateRunLoopSource({ ptr in
             guard let ptr = ptr else { return }
             let view = Unmanaged<NotchWidgetView>.fromOpaque(ptr).takeUnretainedValue()
-            DispatchQueue.main.async { view.updateBatteryBadge() }
+            DispatchQueue.main.async { [weak view] in
+                guard let view = view, view.state == .open else { return }
+                view.updateBatteryBadge()
+            }
         }, ctx)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
             powerRunLoopSource = src
@@ -1810,36 +2499,72 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             let f = self.isAnimatingCollapse ? self.windowFrame(for: self.state) : w.frame
             let topLimit = max(f.maxY, self.geometry.screenFrame.maxY) + 2.0
             if pt.x >= f.minX && pt.x <= f.maxX && pt.y >= f.minY && pt.y <= topLimit {
-                DispatchQueue.main.async { [self] in
-                    if self.state != .open {
-                        self.sneakDismissWorkItem?.cancel()
-                        self.applyState(.open, animated: true)
-                    }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.state != .open else { return }
+                    self.sneakDismissWorkItem?.cancel()
+                    self.sneakDismissWorkItem = nil
+                    self.applyState(.open, animated: true)
                 }
             }
         }
     }
 
+    @objc private func onWindowDidResignKey() {
+        if isEditingPomoTime {
+            endPomoTimeEdit(commit: false)
+        } else if let notchWin = window as? NotchWidgetWindow, notchWin.allowKeyForInput {
+            notchWin.allowKeyForInput = false
+        }
+    }
+
+    @objc private func onWindowOcclusionChanged() {
+        if let w = window, !w.isVisible {
+            if isEditingPomoTime {
+                endPomoTimeEdit(commit: false)
+            }
+            if state == .open && !isPinned {
+                applyState(collapsedTargetState, animated: false)
+            }
+        }
+        updateEqualizerAnimations()
+        updateLocalTicker()
+    }
+
     @objc private func onThemeChanged() {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let sig = ThemeSignature.current()
+            guard sig != self.lastAppliedThemeSignature else { return }
+            self.lastAppliedThemeSignature = sig
             self.applyThemeColors()
-            self.needsDisplay = true
         }
     }
 
     @objc private func onTasksReload() {
-        DispatchQueue.main.async { self.refreshGlancePanel() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lastGlanceSignature = nil
+            if self.state == .open && self.homeBuilt && self.activeTab == .home {
+                self.refreshGlancePanel()
+            }
+        }
     }
 
     @objc private func onScreenChanged() {
         geometry = NotchGeometry.current(for: window?.screen ?? NSScreen.main)
-        repositionWindowToTopCenter()
-        applyState(state, animated: false)
+        if window != nil {
+            repositionWindowToTopCenter()
+        } else {
+            applyState(state, animated: false)
+        }
     }
 
     func repositionWindowToTopCenter() {
         guard let w = window else { return }
         geometry = NotchGeometry.current(for: w.screen ?? NSScreen.main)
+        isAnimatingCollapse = false
+        delayedShrinkWorkItem?.cancel()
+        delayedShrinkWorkItem = nil
         isTransitioningWindowFrame = true
         w.setFrame(windowFrame(for: state), display: true)
         isTransitioningWindowFrame = false
@@ -1849,9 +2574,13 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
 
     @objc private func onAppTerminated(_ notif: Notification) {
         guard let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        if (app.bundleIdentifier == "com.spotify.client" && mediaSource == .spotify) ||
-           (app.bundleIdentifier == "com.apple.Music" && mediaSource == .appleMusic) {
-            DispatchQueue.main.async { self.setMediaOffline() }
+        let bundleID = app.bundleIdentifier
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if (bundleID == "com.spotify.client" && self.mediaSource == .spotify) ||
+               (bundleID == "com.apple.Music" && self.mediaSource == .appleMusic) {
+                self.setMediaOffline()
+            }
         }
     }
 
@@ -1866,20 +2595,50 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
         let track = (info["Name"] as? String) ?? ""
         guard !track.isEmpty else { return }
-        let artist = (info["Artist"] as? String) ?? ""
-        let durMs = (info["Duration"] as? Double) ?? ((info["Duration"] as? Int).map(Double.init) ?? 0)
-        let pos = (info["Playback Position"] as? Double) ?? ((info["Playback Position"] as? Int).map(Double.init) ?? currentPosition)
-        let trackURI = (info["Track ID"] as? String) ?? ""
         let playing = (playerState == "Playing")
-        let res = [track, artist, "", playing ? "true" : "false", String(pos), String(durMs / 1000.0)].joined(separator: "|||")
-        handleMediaResult(res, source: .spotify)
+        // Do not let a paused background Spotify notification clobber actively playing Apple Music
+        if !playing && mediaSource == .appleMusic && isPlaying { return }
+
+        let trackChanged = (track != currentTrack)
+        let artist = (info["Artist"] as? String) ?? ""
+        let durMs = (info["Duration"] as? NSNumber)?.doubleValue ?? 0
+        let pos = (info["Playback Position"] as? NSNumber)?.doubleValue ?? currentPosition
+        let trackURI = (info["Track ID"] as? String) ?? ""
+
+        mediaQueryGen += 1
+        applyMediaUpdate(
+            source: .spotify,
+            track: track,
+            artist: artist,
+            artUrl: "",
+            playing: playing,
+            position: pos,
+            duration: durMs / 1000.0
+        )
 
         if !trackURI.isEmpty {
-            SpotifyArtworkResolver.resolve(trackURI: trackURI) { [weak self] url in
-                guard let self = self, let url = url, url != self.currentArtUrl, self.currentTrack == track else { return }
-                self.currentArtUrl = url
-                self.loadArt(urlStr: url)
+            let needsResolve = (trackURI != currentTrackURI) || currentArtUrl.isEmpty
+            currentTrackURI = trackURI
+            if needsResolve {
+                let expectedTrack = track
+                SpotifyArtworkResolver.resolve(trackURI: trackURI) { [weak self] url in
+                    guard let self = self,
+                          self.mediaSource == .spotify,
+                          self.currentTrack == expectedTrack,
+                          self.currentTrackURI == trackURI else { return }
+                    if let url = url, !url.isEmpty {
+                        if url != self.currentArtUrl {
+                            self.currentArtUrl = url
+                            self.loadArt(urlStr: url)
+                        }
+                    } else {
+                        self.clearArtwork()
+                    }
+                }
             }
+        } else if trackChanged {
+            currentTrackURI = ""
+            clearArtwork()
         }
     }
 
@@ -1890,25 +2649,47 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
             return
         }
         // Small delay so a quit-in-progress Music app is already gone before we check `is running`
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+        appleMusicRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             self?.refreshAppleMusic()
         }
+        appleMusicRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     private func refreshMediaState() {
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty {
+        if mediaSource == .appleMusic && isAppRunning("com.apple.Music") {
+            refreshAppleMusic()
+        } else if mediaSource == .spotify && isAppRunning("com.spotify.client") {
             refreshSpotify()
-        } else if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty {
+        } else if isAppRunning("com.spotify.client") {
+            refreshSpotify(fallbackToAppleMusic: true)
+        } else if isAppRunning("com.apple.Music") {
             refreshAppleMusic()
         } else {
             setMediaOffline()
         }
     }
 
-    private func refreshSpotify() {
-        guard isAppRunning("com.spotify.client") else {
-            setMediaOffline(); return
+    private func refreshActiveMediaSource() {
+        switch mediaSource {
+        case .spotify:    refreshSpotify()
+        case .appleMusic: refreshAppleMusic()
+        case .none:       refreshMediaState()
         }
+    }
+
+    private func refreshSpotify(fallbackToAppleMusic: Bool = false) {
+        guard isAppRunning("com.spotify.client") else {
+            if fallbackToAppleMusic && isAppRunning("com.apple.Music") {
+                refreshAppleMusic()
+            } else {
+                setMediaOffline()
+            }
+            return
+        }
+        mediaQueryGen += 1
+        let gen = mediaQueryGen
         let body = """
             if player state is playing or player state is paused then
                 set trackName to name of current track
@@ -1922,14 +2703,28 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         """
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let res = runGuardedAppScript(bundleID: "com.spotify.client", appName: "Spotify", body: body)
-            DispatchQueue.main.async { self?.handleMediaResult(res, source: .spotify) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.mediaQueryGen == gen else { return }
+                if (res == "OFFLINE" || res.isEmpty) && fallbackToAppleMusic && isAppRunning("com.apple.Music") {
+                    self.refreshAppleMusic()
+                    return
+                }
+                guard isAppRunning("com.spotify.client") else {
+                    self.setMediaOffline()
+                    return
+                }
+                self.handleMediaResult(res, source: .spotify)
+            }
         }
     }
 
     private func refreshAppleMusic() {
         guard isAppRunning("com.apple.Music") else {
-            setMediaOffline(); return
+            setMediaOffline()
+            return
         }
+        mediaQueryGen += 1
+        let gen = mediaQueryGen
         let body = """
             if player state is playing or player state is paused then
                 set trackName to name of current track
@@ -1942,23 +2737,61 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         """
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let res = runGuardedAppScript(bundleID: "com.apple.Music", appName: "Music", body: body)
-            DispatchQueue.main.async { self?.handleMediaResult(res, source: .appleMusic) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.mediaQueryGen == gen else { return }
+                guard isAppRunning("com.apple.Music") else {
+                    self.setMediaOffline()
+                    return
+                }
+                self.handleMediaResult(res, source: .appleMusic)
+            }
+        }
+    }
+
+    private func clearArtwork() {
+        artTask?.cancel()
+        artTask = nil
+        currentArtUrl = ""
+        cachedOpenArtImage = nil
+        compactArtView.image = nil
+        if homeBuilt {
+            artView.image = nil
         }
     }
 
     private func setMediaOffline() {
+        mediaQueryGen += 1
+        appleMusicRefreshWorkItem?.cancel()
+        appleMusicRefreshWorkItem = nil
+        mediaActionRefreshWorkItem?.cancel()
+        mediaActionRefreshWorkItem = nil
+
+        let wasPlaying = isPlaying
         mediaSource = .none
         isPlaying = false
-        compactEqView.isPlaying = false
-        openEqView.isPlaying = false
+        currentTrack = ""
+        currentArtist = ""
+        currentTrackURI = ""
+        currentPosition = 0
+        currentDuration = 1
+        playbackAnchorPosition = 0
+        clearArtwork()
+
+        if homeBuilt {
+            setMediaControlsHidden(true)
+        }
+        updateEqualizerAnimations()
         updateLocalTicker()
-        setMediaControlsHidden(true)
         if state == .liveActivity || state == .sneak {
-            applyState(collapsedTargetState, animated: true)
+            let target = collapsedTargetState
+            if state != target || wasPlaying {
+                applyState(target, animated: true)
+            }
         }
     }
 
     private func setMediaControlsHidden(_ hidden: Bool) {
+        guard homeBuilt else { return }
         artView.isHidden = hidden
         playerSourceBadge.isHidden = hidden
         trackLabel.isHidden = hidden
@@ -1973,6 +2806,24 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         offlineLabel.isHidden = !hidden
     }
 
+    private func syncMediaViewsToCurrentState() {
+        guard homeBuilt else { return }
+        if mediaSource == .none {
+            setMediaControlsHidden(true)
+            return
+        }
+        playerSourceBadge.stringValue = (mediaSource == .spotify) ? "SPOTIFY" : "APPLE MUSIC"
+        trackLabel.stringValue = currentTrack
+        artistLabel.stringValue = currentArtist
+        updatePlayButtonGlyph(playing: isPlaying)
+        artView.image = cachedOpenArtImage
+        let pos = interpolatedMediaPosition()
+        currTimeLabel.stringValue = fmtTime(pos)
+        durTimeLabel.stringValue = fmtTime(currentDuration)
+        progressBar.progress = CGFloat(pos / currentDuration)
+        setMediaControlsHidden(false)
+    }
+
     private func handleMediaResult(_ res: String, source: MediaSource) {
         if res == "OFFLINE" || res.isEmpty {
             setMediaOffline()
@@ -1980,36 +2831,63 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
         }
         let p = res.components(separatedBy: "|||")
         guard p.count >= 6 else { return }
+        applyMediaUpdate(
+            source: source,
+            track: p[0],
+            artist: p[1],
+            artUrl: p[2],
+            playing: (p[3] == "true"),
+            position: Double(p[4]) ?? 0,
+            duration: Double(p[5]) ?? 1
+        )
+    }
 
-        let track = p[0], artist = p[1], artUrl = p[2]
-        let playing = (p[3] == "true")
+    private func applyMediaUpdate(
+        source: MediaSource,
+        track: String,
+        artist: String,
+        artUrl: String,
+        playing: Bool,
+        position: Double,
+        duration: Double
+    ) {
+        let prevSource = mediaSource
+        let wasPlaying = isPlaying
         let trackChanged = (track != currentTrack && !track.isEmpty)
 
         mediaSource = source
         currentTrack = track
         currentArtist = artist
         isPlaying = playing
-        currentPosition = Double(p[4]) ?? 0
-        currentDuration = max(1, Double(p[5]) ?? 1)
+        currentDuration = max(1, duration.isFinite ? duration : 1)
+        currentPosition = max(0, min(position.isFinite ? position : 0, currentDuration))
+        playbackAnchorPosition = currentPosition
+        playbackAnchorDate = Date()
+        lastMediaSyncDate = playbackAnchorDate
 
-        playerSourceBadge.stringValue = (source == .spotify) ? "SPOTIFY" : "APPLE MUSIC"
-        trackLabel.stringValue = track
-        artistLabel.stringValue = artist
-        playBtn.title = playing ? "⏸" : "▶"
-        compactEqView.isPlaying = playing
-        openEqView.isPlaying = playing
-        currTimeLabel.stringValue = fmtTime(currentPosition)
-        durTimeLabel.stringValue = fmtTime(currentDuration)
-        progressBar.progress = CGFloat(currentPosition / currentDuration)
-        setMediaControlsHidden(false)
-        updateLocalTicker()
+        if source == .appleMusic && (prevSource != .appleMusic || trackChanged) {
+            clearArtwork()
+        }
+
+        if homeBuilt {
+            playerSourceBadge.stringValue = (source == .spotify) ? "SPOTIFY" : "APPLE MUSIC"
+            trackLabel.stringValue = track
+            artistLabel.stringValue = artist
+            updatePlayButtonGlyph(playing: playing)
+            if !progressBar.isScrubbing {
+                currTimeLabel.stringValue = fmtTime(currentPosition)
+                progressBar.progress = CGFloat(currentPosition / currentDuration)
+            }
+            durTimeLabel.stringValue = fmtTime(currentDuration)
+            setMediaControlsHidden(false)
+        }
 
         if !artUrl.isEmpty && artUrl != currentArtUrl {
             currentArtUrl = artUrl
             loadArt(urlStr: artUrl)
         }
 
-        // Trigger BoringNotch sneak-peek on new track when collapsed!
+        // Trigger BoringNotch sneak-peek on new track when collapsed
         if state != .open {
             if trackChanged && playing {
                 sneakLabel.stringValue = "\(track) — \(artist)"
@@ -2023,41 +2901,102 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: dismiss)
             } else {
                 let desired = collapsedTargetState
-                if state != desired {
+                if state != desired || (state == .liveActivity && wasPlaying != playing) {
                     applyState(desired, animated: true)
                 }
             }
         }
+
+        updateEqualizerAnimations()
+        updateLocalTicker()
+    }
+
+    private static func downsampleImage(data: Data, maxPixelSize: CGFloat, pointSize: NSSize) -> NSImage? {
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+            return NSImage(cgImage: cg, size: pointSize)
+        }
+    }
+
+    private func ensureArtSession() -> URLSession {
+        if let session = artSession { return session }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        let session = URLSession(configuration: config)
+        artSession = session
+        return session
     }
 
     private func loadArt(urlStr: String) {
         artTask?.cancel()
         guard let url = URL(string: urlStr) else { return }
-        artTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data = data, let img = NSImage(data: data) else { return }
-            DispatchQueue.main.async {
-                self?.artView.image = img
-                self?.compactArtView.image = img
+        let expectedUrl = urlStr
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpShouldHandleCookies = false
+        artTask = ensureArtSession().dataTask(with: request) { [weak self] data, _, _ in
+            guard let data = data, !data.isEmpty else { return }
+            let openImg = Self.downsampleImage(data: data, maxPixelSize: 240, pointSize: NSSize(width: 120, height: 120))
+            let compactImg = Self.downsampleImage(data: data, maxPixelSize: 48, pointSize: NSSize(width: 24, height: 24))
+            guard openImg != nil || compactImg != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      self.mediaSource != .none,
+                      self.currentArtUrl == expectedUrl else { return }
+                self.cachedOpenArtImage = openImg
+                self.compactArtView.image = compactImg ?? openImg
+                if self.homeBuilt {
+                    self.artView.image = openImg
+                }
             }
         }
         artTask?.resume()
     }
 
+    private func interpolatedMediaPosition() -> Double {
+        guard isPlaying else { return currentPosition }
+        let elapsed = max(0, Date().timeIntervalSince(playbackAnchorDate))
+        return min(playbackAnchorPosition + elapsed, currentDuration)
+    }
+
+    private func syncMediaProgressFromAnchor() {
+        guard homeBuilt, mediaSource != .none, !progressBar.isScrubbing else { return }
+        let pos = interpolatedMediaPosition()
+        currentPosition = pos
+        currTimeLabel.stringValue = fmtTime(pos)
+        progressBar.progress = CGFloat(pos / currentDuration)
+    }
+
     private func updateLocalTicker() {
-        if isPlaying {
+        let shouldTick = isPlaying && state == .open && activeTab == .home && homeBuilt && (window?.isVisible ?? false)
+        if shouldTick {
             guard localTickTimer == nil else { return }
             resyncCounter = 0
-            localTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                guard let self = self, self.isPlaying else { return }
-                self.currentPosition = min(self.currentPosition + 1.0, self.currentDuration)
-                self.currTimeLabel.stringValue = self.fmtTime(self.currentPosition)
-                self.progressBar.progress = CGFloat(self.currentPosition / self.currentDuration)
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self = self, self.isPlaying, self.state == .open, self.activeTab == .home else {
+                    self?.updateLocalTicker()
+                    return
+                }
+                self.syncMediaProgressFromAnchor()
                 self.resyncCounter += 1
                 if self.resyncCounter >= 20 {
                     self.resyncCounter = 0
-                    self.refreshMediaState()
+                    self.refreshActiveMediaSource()
                 }
             }
+            timer.tolerance = 0.15
+            localTickTimer = timer
         } else {
             localTickTimer?.invalidate()
             localTickTimer = nil
@@ -2065,7 +3004,7 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     private func fmtTime(_ sec: Double) -> String {
-        guard sec > 0 && !sec.isNaN && !sec.isInfinite else { return "0:00" }
+        guard sec > 0 && sec.isFinite else { return "0:00" }
         let t = Int(sec)
         return String(format: "%d:%02d", t / 60, t % 60)
     }
@@ -2075,36 +3014,60 @@ class NotchWidgetView: NSView, NSTextFieldDelegate {
     }
 
     private func seekTo(fraction: CGFloat) {
-        let targetSec = Double(fraction) * currentDuration
+        guard mediaSource != .none else { return }
+        let targetSec = max(0, min(Double(fraction) * currentDuration, currentDuration))
         currentPosition = targetSec
-        currTimeLabel.stringValue = fmtTime(targetSec)
+        playbackAnchorPosition = targetSec
+        playbackAnchorDate = Date()
+        if homeBuilt {
+            currTimeLabel.stringValue = fmtTime(targetSec)
+        }
+        mediaQueryGen += 1
         let app = mediaBundle
         DispatchQueue.global(qos: .userInitiated).async {
             _ = runGuardedAppScript(bundleID: app.id, appName: app.name, body: "set player position to \(targetSec)")
         }
     }
 
+    private func scheduleMediaActionRefresh(delay: TimeInterval) {
+        mediaActionRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.refreshActiveMediaSource()
+        }
+        mediaActionRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     @objc private func onPrev() {
+        guard mediaSource != .none else { return }
         let app = mediaBundle
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runGuardedAppScript(bundleID: app.id, appName: app.name, body: "previous track")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.refreshMediaState() }
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleMediaActionRefresh(delay: 0.25)
+            }
         }
     }
 
     @objc private func onPlayPause() {
+        guard mediaSource != .none else { return }
         let app = mediaBundle
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runGuardedAppScript(bundleID: app.id, appName: app.name, body: "playpause")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.refreshMediaState() }
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleMediaActionRefresh(delay: 0.2)
+            }
         }
     }
 
     @objc private func onNext() {
+        guard mediaSource != .none else { return }
         let app = mediaBundle
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = runGuardedAppScript(bundleID: app.id, appName: app.name, body: "next track")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.refreshMediaState() }
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleMediaActionRefresh(delay: 0.25)
+            }
         }
     }
 }

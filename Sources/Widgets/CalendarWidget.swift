@@ -20,13 +20,19 @@ final class CalendarEventStore {
     static let shared = CalendarEventStore()
     private let url = AppPaths.file("calendar_events.json")
     private(set) var events: [CalendarEvent] = []
+    private var eventDateKeys: Set<String> = []
 
     private init() { load() }
+
+    private func rebuildIndex() {
+        eventDateKeys = Set(events.map(\.dateKey))
+    }
 
     func load() {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([CalendarEvent].self, from: data) else { return }
         events = decoded
+        rebuildIndex()
     }
 
     func save() {
@@ -36,8 +42,12 @@ final class CalendarEventStore {
     }
 
     func events(for dateKey: String) -> [CalendarEvent] { events.filter { $0.dateKey == dateKey } }
-    func hasEvents(for dateKey: String) -> Bool { events.contains { $0.dateKey == dateKey } }
-    func add(_ ev: CalendarEvent) { events.append(ev); save() }
+    func hasEvents(for dateKey: String) -> Bool { eventDateKeys.contains(dateKey) }
+    func add(_ ev: CalendarEvent) {
+        events.append(ev)
+        eventDateKeys.insert(ev.dateKey)
+        save()
+    }
 
     func updateTitle(id: UUID, title: String) {
         if let idx = events.firstIndex(where: { $0.id == id }) {
@@ -46,15 +56,22 @@ final class CalendarEventStore {
         }
     }
 
-    func delete(id: UUID) { events.removeAll { $0.id == id }; save() }
+    func delete(id: UUID) {
+        let before = events.count
+        events.removeAll { $0.id == id }
+        if events.count != before {
+            rebuildIndex()
+            save()
+        }
+    }
 }
 
 // MARK: - Optional Weekly Recurring Day Highlights
 // To highlight recurring weekdays (e.g. gym, chores, study days), either:
 //   1. Create `~/Library/Application Support/CustomER/calendar_config.json`, OR
 //   2. Edit `CalendarConfig.defaultConfig` below and recompile.
-struct CalendarConfig: Codable {
-    struct DayTag: Codable {
+struct CalendarConfig: Codable, Equatable {
+    struct DayTag: Codable, Equatable {
         var weekdays: [Int]   // 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
         var hexColor: String
     }
@@ -83,38 +100,306 @@ struct CalendarConfig: Codable {
     }
 }
 
+// MARK: - Single-Layer Calendar Grid Renderer (Eliminates 90+ Subviews & CALayers)
+private final class CalendarGridView: NSView {
+    struct RenderState: Equatable {
+        var year: Int
+        var month: Int
+        var firstWeekday: Int
+        var numDays: Int
+        var rowCount: Int
+        var todayDay: Int?
+        var eventDays: Set<Int>
+    }
+
+    private static let headers = ["S", "M", "T", "W", "T", "F", "S"]
+    private static let eventPurple = NSColor(hex: "#8B5CF6")
+    private static let eventLightPurple = NSColor(hex: "#C4B5FD")
+    private static let eventDarkPurple = NSColor(hex: "#6D28D9")
+
+    var state: RenderState?
+    var weekdayTagColors: [Int: NSColor] = [:]
+
+    override var isFlipped: Bool { true }
+
+    private let headerH: CGFloat = 18.0
+    private let insetX: CGFloat = 2.0
+    private let insetY: CGFloat = 2.0
+
+    func dayNumber(at point: NSPoint) -> Int? {
+        guard let state = state, bounds.width > 0, bounds.height > headerH else { return nil }
+        guard point.x >= 0, point.x < bounds.width, point.y >= headerH, point.y < bounds.height else { return nil }
+        let colW = bounds.width / 7.0
+        let rowsCount = max(5, state.rowCount)
+        let daysAreaH = max(40, bounds.height - headerH)
+        let rowH = daysAreaH / CGFloat(rowsCount)
+        let c = Int(point.x / colW)
+        let r = Int((point.y - headerH) / rowH)
+        guard c >= 0, c < 7, r >= 0, r < rowsCount else { return nil }
+        let dNum = r * 7 + c - state.firstWeekday + 1
+        guard dNum >= 1 && dNum <= state.numDays else { return nil }
+        return dNum
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let state = state, bounds.width > 0, bounds.height > headerH else { return }
+
+        let colW = bounds.width / 7.0
+        let rowsCount = max(5, state.rowCount)
+        let daysAreaH = max(40, bounds.height - headerH)
+        let rowH = daysAreaH / CGFloat(rowsCount)
+
+        let preset = ThemeManager.shared.currentPreset
+        let headerFont = dynamicFont(size: 10, weight: .bold)
+        let dayBoldFont = dynamicFont(size: 11, weight: .bold)
+        let daySemiboldFont = dynamicFont(size: 11, weight: .semibold)
+        let dayMediumFont = dynamicFont(size: 11, weight: .medium)
+        let cornerRadius = preset.cornerRadius
+
+        let centerPara = NSMutableParagraphStyle()
+        centerPara.alignment = .center
+        centerPara.lineBreakMode = .byClipping
+
+        func drawCentered(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: centerPara
+            ]
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            let textSize = attrStr.size()
+            let visualMidFromTop = (font.ascender - font.capHeight) + (font.capHeight / 2.0)
+            let y = rect.minY + (rect.height / 2.0) - visualMidFromTop
+            let drawRect = NSRect(
+                x: rect.minX,
+                y: round(y * 2.0) / 2.0,
+                width: rect.width,
+                height: ceil(textSize.height) + 2.0
+            )
+            attrStr.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+
+        // 1. Weekday headers
+        for (c, sym) in Self.headers.enumerated() {
+            let hRect = NSRect(x: CGFloat(c) * colW, y: 0, width: colW, height: headerH)
+            drawCentered(sym, in: hRect, font: headerFont, color: weekdayTagColors[c] ?? kDim)
+        }
+
+        // 2. Day cells
+        let totalCells = rowsCount * 7
+        for i in 0..<totalCells {
+            let dNum = i - state.firstWeekday + 1
+            guard dNum >= 1 && dNum <= state.numDays else { continue }
+
+            let r = i / 7
+            let c = i % 7
+            let cellRect = NSRect(
+                x: CGFloat(c) * colW + insetX,
+                y: headerH + CGFloat(r) * rowH + insetY,
+                width: max(8, colW - insetX * 2),
+                height: max(8, rowH - insetY * 2)
+            )
+            guard cellRect.intersects(dirtyRect) else { continue }
+
+            let hasEv = state.eventDays.contains(dNum)
+            let recurringColor = weekdayTagColors[c]
+            let isToday = (state.todayDay == dNum)
+
+            let fillColor: NSColor?
+            let borderColor: NSColor?
+            let borderWidth: CGFloat
+            let textColor: NSColor
+            let font: NSFont
+            var dotColor: NSColor?
+
+            if isToday {
+                let fg: NSColor = (preset == .glass || preset == .childish) ? .white : kSurface
+                fillColor = kAccent
+                textColor = fg
+                font = dayBoldFont
+                borderWidth = recurringColor != nil ? 2.0 : kBorderWidth
+                borderColor = recurringColor ?? kBorder
+                if hasEv { dotColor = fg }
+            } else if hasEv {
+                let evBase = Self.eventPurple ?? kAccent
+                let fg: NSColor = (preset == .glass) ? (Self.eventLightPurple ?? kText) : (Self.eventDarkPurple ?? kText)
+                fillColor = evBase.withAlphaComponent(0.25)
+                textColor = fg
+                font = dayBoldFont
+                borderWidth = 1.5
+                borderColor = evBase.withAlphaComponent(0.6)
+                dotColor = fg
+            } else if let rc = recurringColor {
+                fillColor = rc.withAlphaComponent(0.22)
+                textColor = rc
+                font = daySemiboldFont
+                borderWidth = 1.0
+                borderColor = rc.withAlphaComponent(0.55)
+            } else {
+                fillColor = nil
+                textColor = kText
+                font = dayMediumFont
+                borderWidth = 0
+                borderColor = nil
+            }
+
+            if let fill = fillColor {
+                let path = NSBezierPath(roundedRect: cellRect, xRadius: cornerRadius, yRadius: cornerRadius)
+                fill.setFill()
+                path.fill()
+            }
+            if borderWidth > 0, let stroke = borderColor {
+                let half = borderWidth / 2.0
+                let strokeRect = cellRect.insetBy(dx: half, dy: half)
+                let path = NSBezierPath(roundedRect: strokeRect, xRadius: max(0, cornerRadius - half), yRadius: max(0, cornerRadius - half))
+                path.lineWidth = borderWidth
+                stroke.setStroke()
+                path.stroke()
+            }
+
+            drawCentered("\(dNum)", in: cellRect, font: font, color: textColor)
+
+            if let dot = dotColor {
+                let dotRect = NSRect(x: cellRect.minX + (cellRect.width - 3.5) / 2.0, y: cellRect.maxY - 6.0, width: 3.5, height: 3.5)
+                dot.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+        }
+    }
+}
+
 // MARK: - 2. MONTHLY CALENDAR WIDGET (with Month Navigation & Events)
 class CalendarView: BaseWidgetView {
     private let titleLabel  = NSTextField()
     private let prevBtn     = NSButton()
     private let nextBtn     = NSButton()
     private let legendLabel = NSTextField()
-    private var dayViews: [NSTextField] = []
-    private var eventDots: [NSView] = []
+    private let gridView    = CalendarGridView()
+
     private var displayedMonthOffset = 0
-    private var currentRowCount = 6
     private var calendarConfig = CalendarConfig.load()
-    private var refreshTimer: Timer?
+    private var weekdayTagColors: [Int: NSColor] = [:]
+    private var midnightTimer: Timer?
+    private var needsRefreshWhenVisible = true
 
     init(frame: NSRect) {
         super.init(frame: frame, widgetKey: "calendar")
+        rebuildWeekdayColors()
         build()
         setupDailyRefresh()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    deinit { refreshTimer?.invalidate() }
+    deinit { midnightTimer?.invalidate() }
 
-    private func setupDailyRefresh() {
-        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSCalendarDayChanged, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onDayChanged), name: NSWorkspace.didWakeNotification, object: nil)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
-            self?.updateCalendar()
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWin = self.window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let win = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(onWindowOcclusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
+            }
         }
     }
 
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true {
+            if needsRefreshWhenVisible || gridView.state == nil {
+                updateCalendar(force: true)
+            }
+            if midnightTimer == nil { scheduleNextMidnightTimer() }
+        }
+    }
+
+    @objc private func onWindowOcclusionChanged() {
+        syncVisibilityState()
+    }
+
+    private func syncVisibilityState() {
+        guard let win = self.window else { return }
+        if win.isVisible {
+            if needsRefreshWhenVisible || gridView.state == nil {
+                updateCalendar(force: needsRefreshWhenVisible)
+            }
+            if midnightTimer == nil {
+                scheduleNextMidnightTimer()
+            }
+        } else {
+            midnightTimer?.invalidate()
+            midnightTimer = nil
+            gridView.state = nil
+            gridView.layer?.contents = nil
+            needsRefreshWhenVisible = true
+        }
+    }
+
+    private func rebuildWeekdayColors() {
+        var map: [Int: NSColor] = [:]
+        for tag in calendarConfig.tags {
+            guard let color = NSColor(hex: tag.hexColor) else { continue }
+            for wd in tag.weekdays where map[wd] == nil {
+                map[wd] = color
+            }
+        }
+        weekdayTagColors = map
+        gridView.weekdayTagColors = map
+    }
+
+    private func setupDailyRefresh() {
+        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSCalendarDayChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSSystemClockDidChange, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onDayChanged), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    private func scheduleNextMidnightTimer() {
+        midnightTimer?.invalidate()
+        guard window?.isVisible == true else {
+            midnightTimer = nil
+            return
+        }
+        let now = Date()
+        let cal = Calendar.current
+        let midnightComps = DateComponents(hour: 0, minute: 0, second: 1)
+        let delay: TimeInterval
+        if let nextMidnight = cal.nextDate(after: now, matching: midnightComps, matchingPolicy: .nextTimePreservingSmallerComponents) {
+            delay = max(1.0, nextMidnight.timeIntervalSince(now))
+        } else {
+            delay = 3600.0
+        }
+        let t = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.updateCalendar(force: false)
+            self.scheduleNextMidnightTimer()
+        }
+        t.tolerance = min(5.0, delay * 0.05)
+        midnightTimer = t
+    }
+
     @objc private func onDayChanged() {
-        DispatchQueue.main.async { self.updateCalendar() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let reloaded = CalendarConfig.load()
+            let configChanged = (reloaded != self.calendarConfig)
+            if configChanged {
+                self.calendarConfig = reloaded
+                self.rebuildWeekdayColors()
+                self.legendLabel.stringValue = reloaded.legend
+            }
+            if self.window?.isVisible == true {
+                self.updateCalendar(force: configChanged)
+                self.scheduleNextMidnightTimer()
+            } else {
+                self.needsRefreshWhenVisible = true
+            }
+        }
     }
 
     private func build() {
@@ -145,47 +430,7 @@ class CalendarView: BaseWidgetView {
         legendLabel.isEditable = false; legendLabel.isBordered = false; legendLabel.drawsBackground = false; legendLabel.backgroundColor = .clear
         addSubview(legendLabel)
 
-        let headers = ["S", "M", "T", "W", "T", "F", "S"]
-        for (idx, h) in headers.enumerated() {
-            let lbl = NSTextField()
-            let cell = CenteredTextFieldCell(textCell: h)
-            cell.alignment = .center; cell.font = dynamicFont(size: 10, weight: .bold)
-            lbl.cell = cell; lbl.stringValue = h
-            lbl.isEditable = false; lbl.isBordered = false; lbl.drawsBackground = false; lbl.backgroundColor = .clear
-            if let tagColor = tagColorForWeekday(idx) {
-                lbl.textColor = tagColor; lbl.tag = 100
-            } else {
-                lbl.textColor = kDim; lbl.tag = 99
-            }
-            addSubview(lbl); dayViews.append(lbl)
-        }
-
-        for _ in 0..<42 {
-            let lbl = NSTextField()
-            let cell = CenteredTextFieldCell(textCell: "")
-            cell.alignment = .center; cell.font = dynamicFont(size: 11, weight: .bold)
-            lbl.cell = cell
-            lbl.isEditable = false; lbl.isBordered = false; lbl.drawsBackground = false; lbl.backgroundColor = .clear
-            lbl.wantsLayer = true; lbl.layer?.cornerRadius = kRadius
-            let dclick = NSClickGestureRecognizer(target: self, action: #selector(dayDoubleClicked(_:)))
-            dclick.numberOfClicksRequired = 2
-            lbl.addGestureRecognizer(dclick)
-
-            let dot = NSView()
-            dot.wantsLayer = true; dot.layer?.cornerRadius = 1.5; dot.isHidden = true
-            lbl.addSubview(dot)
-            eventDots.append(dot)
-
-            addSubview(lbl); dayViews.append(lbl)
-        }
-        updateCalendar()
-    }
-
-    private func tagColorForWeekday(_ weekdayIndex: Int) -> NSColor? {
-        for tag in calendarConfig.tags where tag.weekdays.contains(weekdayIndex) {
-            if let c = NSColor(hex: tag.hexColor) { return c }
-        }
-        return nil
+        addSubview(gridView)
     }
 
     private func displayedDate() -> Date {
@@ -194,137 +439,85 @@ class CalendarView: BaseWidgetView {
         return cal.date(byAdding: .month, value: displayedMonthOffset, to: base) ?? base
     }
 
-    @objc private func prevMonth()   { displayedMonthOffset -= 1; updateCalendar() }
-    @objc private func nextMonth()   { displayedMonthOffset += 1; updateCalendar() }
-    @objc private func jumpToToday() { displayedMonthOffset = 0; updateCalendar() }
+    @objc private func prevMonth()   { displayedMonthOffset -= 1; updateCalendar(force: true) }
+    @objc private func nextMonth()   { displayedMonthOffset += 1; updateCalendar(force: true) }
+    @objc private func jumpToToday() { guard displayedMonthOffset != 0 else { return }; displayedMonthOffset = 0; updateCalendar(force: true) }
 
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        titleLabel.frame  = NSRect(x: 12, y: h - 30, width: w - 76, height: 20)
-        prevBtn.frame     = NSRect(x: w - 60, y: h - 30, width: 22, height: 20)
-        nextBtn.frame     = NSRect(x: w - 34, y: h - 30, width: 22, height: 20)
-        legendLabel.frame = NSRect(x: 12, y: 6, width: w - 24, height: 14)
+        titleLabel.frame  = NSRect(x: 12, y: h - 30, width: max(0, w - 76), height: 20)
+        prevBtn.frame     = NSRect(x: max(0, w - 60), y: h - 30, width: 22, height: 20)
+        nextBtn.frame     = NSRect(x: max(0, w - 34), y: h - 30, width: 22, height: 20)
+        legendLabel.frame = NSRect(x: 12, y: 6, width: max(0, w - 24), height: 14)
 
-        let gridX: CGFloat = 12
-        let gridBottom: CGFloat = 24
-        let gridTop: CGFloat = h - 36
-        let headerH: CGFloat = 18
-        let colW = (w - 24) / 7.0
-        let rowsCount = max(5, currentRowCount)
-        let daysAreaH = max(40, gridTop - headerH - gridBottom)
-        let rowH = daysAreaH / CGFloat(rowsCount)
-
-        for i in 0..<7 {
-            dayViews[i].frame = NSRect(x: gridX + CGFloat(i) * colW, y: gridTop - headerH, width: colW, height: headerH)
-        }
-
-        let insetX: CGFloat = 2.0
-        let insetY: CGFloat = 2.0
-        for r in 0..<6 {
-            for c in 0..<7 {
-                let idx = 7 + r * 7 + c
-                let lbl = dayViews[idx]
-                if r < rowsCount {
-                    lbl.isHidden = false
-                    let cellRect = NSRect(
-                        x: gridX + CGFloat(c) * colW + insetX,
-                        y: gridBottom + CGFloat(rowsCount - 1 - r) * rowH + insetY,
-                        width: max(8, colW - insetX * 2),
-                        height: max(8, rowH - insetY * 2)
-                    )
-                    lbl.frame = cellRect
-                    let dot = eventDots[r * 7 + c]
-                    dot.frame = NSRect(x: (cellRect.width - 3.5) / 2, y: 2.5, width: 3.5, height: 3.5)
-                } else {
-                    lbl.isHidden = true
-                }
-            }
+        let gridFrame = NSRect(x: 12, y: 24, width: max(0, w - 24), height: max(0, h - 60))
+        if gridView.frame != gridFrame {
+            gridView.frame = gridFrame
+            if window?.isVisible == true { gridView.needsDisplay = true }
         }
     }
 
-    private func updateCalendar() {
+    private func updateCalendar(force: Bool = false) {
+        if let win = self.window, !win.isVisible {
+            needsRefreshWhenVisible = true
+            return
+        }
+        needsRefreshWhenVisible = false
+
         let cal = Calendar.current
         let now = Date()
         let todayComp = cal.dateComponents([.year, .month, .day], from: now)
         let targetDate = displayedDate()
         let comp = cal.dateComponents([.year, .month], from: targetDate)
-        let year = comp.year!, month = comp.month!
+        guard let year = comp.year, let month = comp.month, let today = todayComp.day else { return }
         let isCurrentMonth = (year == todayComp.year && month == todayComp.month)
-        let today = todayComp.day!
-
-        titleLabel.stringValue = AppDateFormatters.monthYear.string(from: targetDate).uppercased()
 
         var fComp = DateComponents(); fComp.year = year; fComp.month = month; fComp.day = 1
-        let fDate = cal.date(from: fComp)!, fWeekday = cal.component(.weekday, from: fDate) - 1
-        let numDays = cal.range(of: .day, in: .month, for: targetDate)!.count
+        guard let fDate = cal.date(from: fComp),
+              let dayRange = cal.range(of: .day, in: .month, for: targetDate) else { return }
+        let fWeekday = cal.component(.weekday, from: fDate) - 1
+        let numDays = dayRange.count
         let neededRows = max(5, Int(ceil(Double(fWeekday + numDays) / 7.0)))
-        if neededRows != currentRowCount {
-            currentRowCount = neededRows
-            needsLayout = true
-        }
 
-        for i in 0..<42 {
-            let lbl = dayViews[7 + i], dNum = i - fWeekday + 1
-            let dot = eventDots[i]
-            let c = i % 7
-            let recurringColor = tagColorForWeekday(c)
-
-            if dNum >= 1 && dNum <= numDays {
-                lbl.tag = dNum
-                let dateKey = String(format: "%04d-%02d-%02d", year, month, dNum)
-                let hasEv = CalendarEventStore.shared.hasEvents(for: dateKey)
-                lbl.stringValue = "\(dNum)"
-                dot.isHidden = !hasEv
-
-                if isCurrentMonth && dNum == today {
-                    lbl.layer?.backgroundColor = kAccent.cgColor
-                    let fg: NSColor = (ThemeManager.shared.currentPreset == .glass || ThemeManager.shared.currentPreset == .childish) ? .white : kSurface
-                    lbl.textColor = fg
-                    lbl.font = dynamicFont(size: 11, weight: .bold)
-                    lbl.layer?.borderWidth = recurringColor != nil ? 2.0 : kBorderWidth
-                    lbl.layer?.borderColor = (recurringColor ?? kBorder).cgColor
-                    dot.layer?.backgroundColor = fg.cgColor
-                } else if hasEv {
-                    lbl.font = dynamicFont(size: 11, weight: .bold)
-                    lbl.layer?.backgroundColor = (NSColor(hex: "#8B5CF6") ?? kAccent).withAlphaComponent(0.25).cgColor
-                    let fg = (ThemeManager.shared.currentPreset == .glass) ? (NSColor(hex: "#C4B5FD") ?? kText) : (NSColor(hex: "#6D28D9") ?? kText)
-                    lbl.textColor = fg
-                    lbl.layer?.borderWidth = 1.5
-                    lbl.layer?.borderColor = (NSColor(hex: "#8B5CF6") ?? kAccent).withAlphaComponent(0.6).cgColor
-                    dot.layer?.backgroundColor = fg.cgColor
-                } else if let rc = recurringColor {
-                    lbl.font = dynamicFont(size: 11, weight: .semibold)
-                    lbl.layer?.backgroundColor = rc.withAlphaComponent(0.22).cgColor
-                    lbl.textColor = rc
-                    lbl.layer?.borderWidth = 1.0
-                    lbl.layer?.borderColor = rc.withAlphaComponent(0.55).cgColor
-                } else {
-                    lbl.font = dynamicFont(size: 11, weight: .medium)
-                    lbl.layer?.backgroundColor = NSColor.clear.cgColor
-                    lbl.textColor = kText
-                    lbl.layer?.borderWidth = 0
-                    lbl.layer?.borderColor = NSColor.clear.cgColor
-                }
-            } else {
-                lbl.tag = 0
-                lbl.stringValue = ""
-                dot.isHidden = true
-                lbl.layer?.backgroundColor = NSColor.clear.cgColor
-                lbl.layer?.borderWidth = 0
-                lbl.layer?.borderColor = NSColor.clear.cgColor
+        var eventDays = Set<Int>()
+        for dNum in 1...numDays {
+            let dateKey = String(format: "%04d-%02d-%02d", year, month, dNum)
+            if CalendarEventStore.shared.hasEvents(for: dateKey) {
+                eventDays.insert(dNum)
             }
-            lbl.needsDisplay = true
         }
+
+        let newState = CalendarGridView.RenderState(
+            year: year,
+            month: month,
+            firstWeekday: fWeekday,
+            numDays: numDays,
+            rowCount: neededRows,
+            todayDay: isCurrentMonth ? today : nil,
+            eventDays: eventDays
+        )
+
+        guard force || gridView.state != newState else { return }
+
+        let titleText = AppDateFormatters.monthYear.string(from: targetDate).uppercased()
+        if titleLabel.stringValue != titleText {
+            titleLabel.stringValue = titleText
+        }
+        gridView.state = newState
+        gridView.needsDisplay = true
     }
 
-    @objc private func dayDoubleClicked(_ sender: NSClickGestureRecognizer) {
-        guard let lbl = sender.view as? NSTextField, lbl.tag > 0 else { return }
-        let day = lbl.tag
-        let comp = Calendar.current.dateComponents([.year, .month], from: displayedDate())
-        let year = comp.year!, month = comp.month!
-        let dateKey = String(format: "%04d-%02d-%02d", year, month, day)
-        manageEvents(for: dateKey, day: day, month: month, year: year)
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            let pt = gridView.convert(event.locationInWindow, from: nil)
+            if let day = gridView.dayNumber(at: pt), let state = gridView.state {
+                let dateKey = String(format: "%04d-%02d-%02d", state.year, state.month, day)
+                manageEvents(for: dateKey, day: day, month: state.month, year: state.year)
+                return
+            }
+        }
+        super.mouseDown(with: event)
     }
 
     private func manageEvents(for dateKey: String, day: Int, month: Int, year: Int) {
@@ -370,16 +563,17 @@ class CalendarView: BaseWidgetView {
         let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         tf.placeholderString = "Event title (e.g. Meeting @ 3PM)"
         alert.accessoryView = tf
+        alert.window.initialFirstResponder = tf
         alert.beginSheetModal(for: window) { [weak self] resp in
             if resp == .alertFirstButtonReturn {
                 let t = tf.stringValue.trimmingCharacters(in: .whitespaces)
                 if !t.isEmpty {
                     CalendarEventStore.shared.add(CalendarEvent(dateKey: dateKey, title: t))
-                    self?.updateCalendar()
+                    self?.updateCalendar(force: true)
                 }
             }
         }
-        DispatchQueue.main.async { tf.becomeFirstResponder() }
+        DispatchQueue.main.async { alert.window.makeFirstResponder(tf) }
     }
 
     private func promptEditEvent(dateTitle: String, events: [CalendarEvent]) {
@@ -409,23 +603,24 @@ class CalendarView: BaseWidgetView {
         let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         tf.stringValue = ev.title
         alert.accessoryView = tf
+        alert.window.initialFirstResponder = tf
         alert.beginSheetModal(for: window) { [weak self] resp in
             if resp == .alertFirstButtonReturn {
                 let newT = tf.stringValue.trimmingCharacters(in: .whitespaces)
                 if !newT.isEmpty {
                     CalendarEventStore.shared.updateTitle(id: ev.id, title: newT)
-                    self?.updateCalendar()
+                    self?.updateCalendar(force: true)
                 }
             }
         }
-        DispatchQueue.main.async { tf.becomeFirstResponder() }
+        DispatchQueue.main.async { alert.window.makeFirstResponder(tf) }
     }
 
     private func promptDeleteEvent(dateTitle: String, events: [CalendarEvent]) {
         guard let window = self.window else { return }
         if events.count == 1 {
             CalendarEventStore.shared.delete(id: events[0].id)
-            updateCalendar()
+            updateCalendar(force: true)
             return
         }
         let alert = NSAlert()
@@ -439,7 +634,7 @@ class CalendarView: BaseWidgetView {
                 let idx = pop.indexOfSelectedItem
                 if idx >= 0 && idx < events.count {
                     CalendarEventStore.shared.delete(id: events[idx].id)
-                    self?.updateCalendar()
+                    self?.updateCalendar(force: true)
                 }
             }
         }
@@ -447,6 +642,7 @@ class CalendarView: BaseWidgetView {
 
     override func applyTheme(preset: ThemePreset) {
         for (btn, sym) in [(prevBtn, "<"), (nextBtn, ">")] {
+            btn.layer?.cornerRadius = preset.cornerRadius
             btn.layer?.backgroundColor = kSurface.cgColor
             btn.layer?.borderColor = kBorder.cgColor
             btn.layer?.borderWidth = kBorderWidth
@@ -456,6 +652,6 @@ class CalendarView: BaseWidgetView {
             ])
         }
         updateThemeRecursively(preset: preset)
-        updateCalendar()
+        updateCalendar(force: true)
     }
 }

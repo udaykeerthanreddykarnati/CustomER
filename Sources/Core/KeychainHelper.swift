@@ -81,8 +81,7 @@ enum KeychainHelper {
 
     private static func writeToFileLocked(_ dict: [String: String]) -> Bool {
         guard let data = try? JSONEncoder().encode(dict) else { return false }
-        AppPaths.writeAtomically(data, to: fileURL, privatePermissions: true)
-        return true
+        return AppPaths.tryWriteAtomically(data, to: fileURL, privatePermissions: true)
     }
 
     private static func loadStoreLocked() -> [String: String] {
@@ -113,18 +112,18 @@ enum KeychainHelper {
 
     @discardableResult
     private static func persistLocked(_ dict: [String: String]) -> Bool {
-        cache = dict
-        if usesSystemKeychain {
-            return writeToKeychainLocked(dict)
-        } else {
-            return writeToFileLocked(dict)
+        let ok = usesSystemKeychain ? writeToKeychainLocked(dict) : writeToFileLocked(dict)
+        if ok {
+            cache = dict
         }
+        return ok
     }
 
     @discardableResult
     static func save(_ value: String, account: String) -> Bool {
         queue.sync {
             var dict = loadStoreLocked()
+            if dict[account] == value { return true }
             dict[account] = value
             return persistLocked(dict)
         }
@@ -140,7 +139,7 @@ enum KeychainHelper {
     static func delete(account: String) -> Bool {
         queue.sync {
             var dict = loadStoreLocked()
-            dict.removeValue(forKey: account)
+            guard dict.removeValue(forKey: account) != nil else { return true }
             return persistLocked(dict)
         }
     }

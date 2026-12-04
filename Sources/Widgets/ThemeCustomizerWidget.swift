@@ -17,6 +17,7 @@ private final class MenuRowView: NSView {
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
     private let hasDelete: Bool
+    private let truncationMode: NSLineBreakMode
 
     var onClick: (() -> Void)?
     var onDelete: (() -> Void)?
@@ -29,6 +30,7 @@ private final class MenuRowView: NSView {
         truncation: NSLineBreakMode = .byTruncatingTail
     ) {
         self.hasDelete = hasDelete
+        self.truncationMode = truncation
         super.init(frame: NSRect(x: 0, y: 0, width: ThemeCustomizerView.menuWidth - 16, height: Self.rowHeight))
         wantsLayer = true
         layer?.cornerRadius = 4.0
@@ -78,22 +80,46 @@ private final class MenuRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        onClick = nil
+        onDelete = nil
+    }
+
     func update(title: String? = nil, detail: String? = nil, swatchColor: NSColor? = nil) {
-        if let title = title { titleLabel.stringValue = title }
+        var layoutChanged = false
+        if let title = title, titleLabel.stringValue != title {
+            titleLabel.stringValue = title
+        }
         if let detail = detail {
-            detailLabel.stringValue = detail
-            detailLabel.isHidden = false
+            if detailLabel.stringValue != detail { detailLabel.stringValue = detail }
+            if detailLabel.isHidden {
+                detailLabel.isHidden = false
+                layoutChanged = true
+            }
         }
         if let swatchColor = swatchColor {
             swatchView.layer?.backgroundColor = swatchColor.cgColor
-            swatchView.isHidden = false
+            if swatchView.isHidden {
+                swatchView.isHidden = false
+                layoutChanged = true
+            }
         }
-        needsLayout = true
+        if layoutChanged {
+            needsLayout = true
+        }
+    }
+
+    func clearHover() {
+        guard isHovered else { return }
+        isHovered = false
+        updateHighlight()
     }
 
     func applyRowTheme() {
         titleLabel.textColor = kText
         titleLabel.font = dynamicFont(size: 11.5, weight: .medium)
+        titleLabel.cell?.usesSingleLineMode = true
+        titleLabel.cell?.lineBreakMode = truncationMode
         detailLabel.textColor = kDim
         detailLabel.font = dynamicFont(size: 10, weight: .semibold)
         swatchView.layer?.borderColor = kBorder.withAlphaComponent(0.6).cgColor
@@ -110,7 +136,7 @@ private final class MenuRowView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -207,28 +233,137 @@ class ThemeCustomizerView: BaseWidgetView {
     private let photosScrollView = NSScrollView()
     private let photosListContainer = FlippedContentView()
     private var photoRows: [MenuRowView] = []
+    private var needsPhotoRowsRefresh = true
+    private var isDeferredPrepareScheduled = false
+    private weak var observedWindow: NSWindow?
 
     init(frame: NSRect) {
         super.init(frame: frame, widgetKey: "theme_customizer")
         build()
-        rebuildPhotoRows(resizeWindow: false)
-        registerPhotoObserver()
+        registerObservers()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func registerPhotoObserver() {
+    deinit {
+        removeWindowObservers()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeWindowObservers()
+        if newWindow == nil {
+            releaseDynamicRowsForHiddenState()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let win = window else {
+            releaseDynamicRowsForHiddenState()
+            return
+        }
+        registerWindowObservers(for: win)
+        DispatchQueue.main.async { [weak self] in
+            self?.syncVisibilityState()
+        }
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true && needsPhotoRowsRefresh && !isDeferredPrepareScheduled {
+            isDeferredPrepareScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isDeferredPrepareScheduled = false
+                if self.window?.isVisible == true && self.needsPhotoRowsRefresh {
+                    self.prepareToShow()
+                }
+            }
+        }
+    }
+
+    private func registerObservers() {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handlePhotosChanged),
             name: PhotoWidgetStore.photosChangedNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowStateChangeDeferred),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
+
+    private func registerWindowObservers(for win: NSWindow) {
+        removeWindowObservers()
+        observedWindow = win
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWindowStateChange), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+        nc.addObserver(self, selector: #selector(handleWindowStateChangeDeferred), name: NSWindow.didResignKeyNotification, object: win)
+        nc.addObserver(self, selector: #selector(handleWindowWillClose), name: NSWindow.willCloseNotification, object: win)
+    }
+
+    private func removeWindowObservers() {
+        guard let win = observedWindow else { return }
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: win)
+        nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: win)
+        nc.removeObserver(self, name: NSWindow.willCloseNotification, object: win)
+        observedWindow = nil
+    }
+
+    @objc private func handleWindowStateChange() {
+        syncVisibilityState()
+    }
+
+    @objc private func handleWindowStateChangeDeferred() {
+        DispatchQueue.main.async { [weak self] in
+            self?.syncVisibilityState()
+        }
+    }
+
+    @objc private func handleWindowWillClose() {
+        releaseDynamicRowsForHiddenState()
+    }
+
+    private func syncVisibilityState() {
+        if window?.isVisible == true {
+            if needsPhotoRowsRefresh {
+                prepareToShow()
+            }
+        } else {
+            releaseDynamicRowsForHiddenState()
+        }
+    }
+
+    private func clearHoverOnStaticRows() {
+        for row in [presetRow, fontRow, textColorRow, bgColorRow, bwRow, resetRow, addPhotoRow, togglePhotosRow] {
+            row.clearHover()
+        }
+    }
+
+    private func releaseDynamicRowsForHiddenState() {
+        clearHoverOnStaticRows()
+        if !photoRows.isEmpty {
+            photoRows.forEach { $0.removeFromSuperview() }
+            photoRows.removeAll()
+        }
+        photosListContainer.frame = .zero
+        needsPhotoRowsRefresh = true
+        isDeferredPrepareScheduled = false
     }
 
     @objc private func handlePhotosChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            guard self.window?.isVisible == true else {
+                self.needsPhotoRowsRefresh = true
+                return
+            }
             self.rebuildPhotoRows(resizeWindow: true)
         }
     }
@@ -306,6 +441,7 @@ class ThemeCustomizerView: BaseWidgetView {
 
         addPhotoRow.onClick = { [weak self] in
             self?.window?.orderOut(nil)
+            self?.releaseDynamicRowsForHiddenState()
             PhotoWidgetManager.shared.promptAddPhotoWidget()
         }
         addSubview(addPhotoRow)
@@ -336,11 +472,15 @@ class ThemeCustomizerView: BaseWidgetView {
 
     @objc private func closeMenu() {
         window?.orderOut(nil)
+        releaseDynamicRowsForHiddenState()
     }
 
     func prepareToShow() {
+        isDeferredPrepareScheduled = false
+        clearHoverOnStaticRows()
         refreshThemeRows()
         rebuildPhotoRows(resizeWindow: false)
+        needsPhotoRowsRefresh = false
         resizeWindowToFitContent()
     }
 
@@ -408,6 +548,10 @@ class ThemeCustomizerView: BaseWidgetView {
 
         photosListContainer.frame = NSRect(x: 0, y: 0, width: rowW, height: CGFloat(items.count) * MenuRowView.rowHeight)
         photosScrollView.hasVerticalScroller = items.count > 6
+        if items.count <= 6 {
+            photosListContainer.scroll(.zero)
+        }
+        needsPhotoRowsRefresh = false
         needsLayout = true
 
         if resizeWindow {

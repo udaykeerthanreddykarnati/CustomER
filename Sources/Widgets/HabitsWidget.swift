@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 // MARK: - 1.5 RECURRING HABITS / DAILY TASKS WIDGET (Resets Daily at 2:00 AM)
-struct Habit: Codable {
+struct Habit: Codable, Equatable {
     var id: UUID
     var title: String
     var completedDates: [String] // "YYYY-MM-DD"
@@ -20,8 +20,8 @@ struct Habit: Codable {
     }
 
     mutating func toggle(on cycleKey: String) {
-        if let idx = completedDates.firstIndex(of: cycleKey) {
-            completedDates.remove(at: idx)
+        if completedDates.contains(cycleKey) {
+            completedDates.removeAll { $0 == cycleKey }
         } else {
             completedDates.append(cycleKey)
         }
@@ -51,7 +51,7 @@ final class HabitStore {
         // Shift time by -2 hours so 00:00–01:59 stays on the previous day cycle and rolls over at 2:00 AM.
         let shifted = cal.date(byAdding: .hour, value: -2, to: date) ?? date
         let comp = cal.dateComponents([.year, .month, .day], from: shifted)
-        return String(format: "%04d-%02d-%02d", comp.year!, comp.month!, comp.day!)
+        return String(format: "%04d-%02d-%02d", comp.year ?? 0, comp.month ?? 0, comp.day ?? 0)
     }
 
     func load() {
@@ -87,8 +87,10 @@ final class HabitStore {
 }
 
 class HabitRowView: NSView {
-    var habit: Habit { didSet { updateUI() } }
-    var currentCycleKey: String { didSet { updateUI() } }
+    private static let doneGreen = NSColor(hex: "#10B981")
+
+    private(set) var habit: Habit
+    private(set) var currentCycleKey: String
     var onToggle: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onEdit: ((UUID, String) -> Void)?
@@ -105,6 +107,13 @@ class HabitRowView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    func configure(habit: Habit, cycleKey: String, force: Bool = false) {
+        let changed = force || self.habit != habit || self.currentCycleKey != cycleKey
+        self.habit = habit
+        self.currentCycleKey = cycleKey
+        if changed { updateUI() }
+    }
+
     private func build() {
         wantsLayer = true
         layer?.cornerRadius = kRadius / 2
@@ -116,7 +125,7 @@ class HabitRowView: NSView {
         check.target = self; check.action = #selector(toggleTapped)
         addSubview(check)
 
-        label.isBordered = false; label.backgroundColor = .clear; label.isEditable = false
+        label.isBordered = false; label.drawsBackground = false; label.backgroundColor = .clear; label.isEditable = false
         label.lineBreakMode = .byTruncatingTail
         let dclick = NSClickGestureRecognizer(target: self, action: #selector(editTapped))
         dclick.numberOfClicksRequired = 2
@@ -135,17 +144,22 @@ class HabitRowView: NSView {
 
     func updateUI() {
         let isDone = habit.isCompleted(on: currentCycleKey)
-        let doneGreen = NSColor(hex: "#10B981") ?? kAccent
+        let doneGreen = Self.doneGreen ?? kAccent
+        layer?.cornerRadius = kRadius / 2
         layer?.backgroundColor = kSurface.cgColor
+        check.layer?.borderWidth = kBorderWidth
         check.layer?.backgroundColor = isDone ? doneGreen.cgColor : NSColor.clear.cgColor
         check.layer?.borderColor = isDone ? doneGreen.cgColor : kBorder.cgColor
+        del.font = dynamicFont(size: 10)
+        del.contentTintColor = kDim
 
         if isDone {
             check.attributedTitle = NSAttributedString(string: "✓", attributes: [.font: dynamicFont(size: 10, weight: .bold), .foregroundColor: NSColor.white])
-            let s = NSMutableAttributedString(string: habit.title)
-            let r = NSRange(location: 0, length: habit.title.utf16.count)
-            s.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: r)
-            s.addAttribute(.foregroundColor, value: kDim, range: r)
+            let s = NSMutableAttributedString(string: habit.title, attributes: [
+                .font: dynamicFont(size: 13, weight: .medium),
+                .foregroundColor: kDim,
+                .strikethroughStyle: NSUnderlineStyle.single.rawValue
+            ])
             label.attributedStringValue = s
         } else {
             check.title = ""
@@ -159,8 +173,8 @@ class HabitRowView: NSView {
         super.layout()
         let h = bounds.height, w = bounds.width
         check.frame = NSRect(x: 10, y: (h - 18) / 2, width: 18, height: 18)
-        del.frame   = NSRect(x: w - 26, y: (h - 18) / 2, width: 18, height: 18)
-        label.frame = NSRect(x: 34, y: (h - 18) / 2, width: w - 64, height: 18)
+        del.frame   = NSRect(x: max(0, w - 26), y: (h - 18) / 2, width: 18, height: 18)
+        label.frame = NSRect(x: 34, y: (h - 18) / 2, width: max(0, w - 64), height: 18)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -189,6 +203,7 @@ class HabitRowView: NSView {
         let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         tf.stringValue = habit.title
         alert.accessoryView = tf
+        alert.window.initialFirstResponder = tf
         alert.beginSheetModal(for: window) { [weak self] r in
             guard let self = self else { return }
             if r == .alertFirstButtonReturn {
@@ -196,7 +211,7 @@ class HabitRowView: NSView {
                 if !t.isEmpty { self.onEdit?(self.habit.id, t) }
             }
         }
-        DispatchQueue.main.async { tf.becomeFirstResponder() }
+        DispatchQueue.main.async { alert.window.makeFirstResponder(tf) }
     }
 }
 
@@ -257,16 +272,17 @@ class AddHabitPanel: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        titleField.frame = NSRect(x: 12, y: h - 44, width: w - 24, height: 30)
-        cancelBtn.frame  = NSRect(x: 12, y: 10, width: (w - 30) / 2, height: 28)
-        addBtn.frame     = NSRect(x: 18 + (w - 30) / 2, y: 10, width: (w - 30) / 2, height: 28)
+        let btnW = max(0, (w - 30) / 2)
+        titleField.frame = NSRect(x: 12, y: h - 44, width: max(0, w - 24), height: 30)
+        cancelBtn.frame  = NSRect(x: 12, y: 10, width: btnW, height: 28)
+        addBtn.frame     = NSRect(x: 18 + btnW, y: 10, width: btnW, height: 28)
     }
 
     func focusField() {
         titleField.layer?.borderColor = kBorder.cgColor
         titleField.layer?.borderWidth = kBorderWidth
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isHidden else { return }
             self.window?.makeKey()
             self.window?.makeFirstResponder(self.titleField)
         }
@@ -313,6 +329,8 @@ class HabitsView: BaseWidgetView {
     private var rows: [UUID: HabitRowView] = [:]
     private var panelShown = false
     private var lastCycleKey: String = HabitStore.currentCycleKey()
+    private var needsReloadWhenVisible = true
+    private var needsThemeRefreshWhenVisible = false
 
     private let scroll    = NSScrollView()
     private let list      = DraggableListContainer()
@@ -320,37 +338,119 @@ class HabitsView: BaseWidgetView {
     private let header    = NSTextField()
     private let badge     = NSTextField()
     private let addBtn    = NSButton()
-    private var refreshTimer: Timer?
+    private var rolloverTimer: Timer?
 
     init(frame: NSRect) {
         super.init(frame: frame, widgetKey: "habits")
         build()
-        reload()
         setupCycleRefresh()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    deinit { refreshTimer?.invalidate() }
+    deinit { rolloverTimer?.invalidate() }
 
-    private func setupCycleRefresh() {
-        NotificationCenter.default.addObserver(self, selector: #selector(checkCycle), name: .NSCalendarDayChanged, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(checkCycle), name: NSWorkspace.didWakeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(onWindowMoved), name: NSWindow.didMoveNotification, object: nil)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            self?.checkCycle()
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWin = self.window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let win = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(onWindowOcclusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
+            }
         }
     }
 
-    @objc private func onWindowMoved(_ notif: Notification) {
-        guard let w = self.window, (notif.object as? NSWindow) == w else { return }
-        PositionManager.shared.savePosition(key: widgetKey, origin: w.frame.origin)
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true {
+            if needsReloadWhenVisible || needsThemeRefreshWhenVisible || HabitStore.currentCycleKey() != lastCycleKey || rolloverTimer == nil {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncVisibilityState()
+                }
+            }
+        }
     }
 
-    @objc private func checkCycle() {
+    @objc private func onWindowOcclusionChanged() {
+        syncVisibilityState()
+    }
+
+    private func syncVisibilityState() {
+        guard let win = self.window else { return }
+        if win.isVisible {
+            if needsReloadWhenVisible || needsThemeRefreshWhenVisible || HabitStore.currentCycleKey() != lastCycleKey {
+                reload(forceTheme: needsThemeRefreshWhenVisible)
+            }
+            if rolloverTimer == nil {
+                scheduleNextRolloverTimer()
+            }
+        } else {
+            rolloverTimer?.invalidate()
+            rolloverTimer = nil
+            if panelShown {
+                panelShown = false
+                window?.makeFirstResponder(nil)
+                panel.alphaValue = 0
+                panel.isHidden = true
+            }
+        }
+    }
+
+    private func setupCycleRefresh() {
+        NotificationCenter.default.addObserver(self, selector: #selector(onClockOrDayChanged), name: .NSCalendarDayChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onClockOrDayChanged), name: .NSSystemClockDidChange, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onClockOrDayChanged), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    private func scheduleNextRolloverTimer() {
+        rolloverTimer?.invalidate()
+        guard window?.isVisible == true else {
+            rolloverTimer = nil
+            return
+        }
+        let now = Date()
+        let cal = Calendar.current
+        let targetComps = DateComponents(hour: 2, minute: 0, second: 1)
+        let delay: TimeInterval
+        if let nextRollover = cal.nextDate(after: now, matching: targetComps, matchingPolicy: .nextTimePreservingSmallerComponents) {
+            delay = max(1.0, nextRollover.timeIntervalSince(now))
+        } else {
+            delay = 3600.0
+        }
+        let t = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.checkCycle()
+            self.scheduleNextRolloverTimer()
+        }
+        t.tolerance = min(5.0, delay * 0.05)
+        rolloverTimer = t
+    }
+
+    @objc private func onClockOrDayChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.checkCycle()
+            if self.window?.isVisible == true {
+                self.scheduleNextRolloverTimer()
+            }
+        }
+    }
+
+    private func checkCycle() {
         let newCycle = HabitStore.currentCycleKey()
         if newCycle != lastCycleKey {
             lastCycleKey = newCycle
-            DispatchQueue.main.async { self.reload() }
+            if window?.isVisible == true {
+                reload()
+            } else {
+                needsReloadWhenVisible = true
+            }
         }
     }
 
@@ -390,29 +490,46 @@ class HabitsView: BaseWidgetView {
         let w = bounds.width, h = bounds.height
         header.frame = NSRect(x: 12, y: h - 34, width: 108, height: 22)
         badge.frame  = NSRect(x: 124, y: h - 34, width: 66, height: 22)
-        addBtn.frame = NSRect(x: w - 68, y: h - 34, width: 56, height: 22)
-        scroll.frame = NSRect(x: 8, y: 8, width: w - 16, height: h - 46)
-        panel.frame  = NSRect(x: 8, y: h - 132, width: w - 16, height: 86)
+        addBtn.frame = NSRect(x: max(0, w - 68), y: h - 34, width: 56, height: 22)
+        scroll.frame = NSRect(x: 8, y: 8, width: max(0, w - 16), height: max(0, h - 46))
+        panel.frame  = NSRect(x: 8, y: h - 132, width: max(0, w - 16), height: 86)
         layoutList()
     }
 
-    func reload() {
+    func reload(forceTheme: Bool = false) {
+        if let win = self.window, !win.isVisible {
+            needsReloadWhenVisible = true
+            if forceTheme { needsThemeRefreshWhenVisible = true }
+            return
+        }
+        let applyThemeStyle = forceTheme || needsThemeRefreshWhenVisible
+        needsReloadWhenVisible = false
+        needsThemeRefreshWhenVisible = false
+
         let cycleKey = HabitStore.currentCycleKey()
         lastCycleKey = cycleKey
         let allHabits = HabitStore.shared.items
         let doneCount = allHabits.filter { $0.isCompleted(on: cycleKey) }.count
-        badge.stringValue = "\(doneCount)/\(allHabits.count) DONE"
+        let badgeText = "\(doneCount)/\(allHabits.count) DONE"
+        if badge.stringValue != badgeText { badge.stringValue = badgeText }
 
-        for (_, row) in rows { row.removeFromSuperview() }
-        rows.removeAll()
+        let activeIDs = Set(allHabits.map(\.id))
+        for (id, row) in rows where !activeIDs.contains(id) {
+            row.removeFromSuperview()
+            rows.removeValue(forKey: id)
+        }
 
         for habit in allHabits {
-            let row = HabitRowView(habit: habit, currentCycleKey: cycleKey)
-            row.onToggle = { [weak self] id in HabitStore.shared.toggle(id: id); self?.reload() }
-            row.onDelete = { [weak self] id in HabitStore.shared.delete(id: id); self?.reload() }
-            row.onEdit   = { [weak self] id, title in HabitStore.shared.updateTitle(id: id, title: title); self?.reload() }
-            rows[habit.id] = row
-            list.addSubview(row)
+            if let existing = rows[habit.id] {
+                existing.configure(habit: habit, cycleKey: cycleKey, force: applyThemeStyle)
+            } else {
+                let row = HabitRowView(habit: habit, currentCycleKey: cycleKey)
+                row.onToggle = { [weak self] id in HabitStore.shared.toggle(id: id); self?.reload() }
+                row.onDelete = { [weak self] id in HabitStore.shared.delete(id: id); self?.reload() }
+                row.onEdit   = { [weak self] id, title in HabitStore.shared.updateTitle(id: id, title: title); self?.reload() }
+                rows[habit.id] = row
+                list.addSubview(row)
+            }
         }
         layoutList()
     }
@@ -423,12 +540,18 @@ class HabitsView: BaseWidgetView {
         let totalH = CGFloat(allHabits.count) * (rowH + gap)
         let w = scroll.bounds.width > 0 ? scroll.bounds.width : 260
         let listH = max(totalH, scroll.bounds.height)
-        list.frame = NSRect(x: 0, y: 0, width: w, height: listH)
+        let targetListFrame = NSRect(x: 0, y: 0, width: w, height: listH)
+        if list.frame != targetListFrame {
+            list.frame = targetListFrame
+        }
 
         for (i, habit) in allHabits.enumerated() {
             guard let row = rows[habit.id] else { continue }
             let y = listH - CGFloat(i + 1) * (rowH + gap)
-            row.frame = NSRect(x: 2, y: y, width: w - 4, height: rowH)
+            let targetRowFrame = NSRect(x: 2, y: y, width: max(0, w - 4), height: rowH)
+            if row.frame != targetRowFrame {
+                row.frame = targetRowFrame
+            }
         }
     }
 
@@ -445,6 +568,7 @@ class HabitsView: BaseWidgetView {
     @objc private func hidePanel() {
         guard panelShown else { return }
         panelShown = false
+        window?.makeFirstResponder(nil)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12; panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
@@ -455,13 +579,17 @@ class HabitsView: BaseWidgetView {
     private func doAdd(_ habit: Habit) { HabitStore.shared.add(habit); hidePanel(); reload() }
 
     override func applyTheme(preset: ThemePreset) {
+        badge.layer?.cornerRadius = kRadius / 2
         badge.layer?.backgroundColor = kSurface.cgColor
         badge.layer?.borderColor = kBorder.cgColor
+        badge.layer?.borderWidth = kBorderWidth
+        addBtn.layer?.cornerRadius = kRadius / 2
         addBtn.layer?.backgroundColor = kAddBg.cgColor
         addBtn.layer?.borderColor = kBorder.cgColor
+        addBtn.layer?.borderWidth = kBorderWidth
         addBtn.contentTintColor = (preset == .glass || preset == .childish) ? .white : kSurface
         panel.refreshTheme()
         updateThemeRecursively(preset: preset)
-        reload()
+        reload(forceTheme: true)
     }
 }

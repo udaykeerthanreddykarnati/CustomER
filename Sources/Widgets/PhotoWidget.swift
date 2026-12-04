@@ -360,8 +360,7 @@ final class PhotoWidgetManager {
         let rawOrigin = NSPoint(x: source.frame.origin.x + 28, y: source.frame.origin.y - 28)
         let clampedOrigin = PositionManager.shared.clampToScreens(origin: rawOrigin, size: size)
 
-        var copy = source
-        copy = PhotoWidgetItem(
+        let copy = PhotoWidgetItem(
             id: UUID(),
             imagePath: source.imagePath,
             x: Double(clampedOrigin.x),
@@ -380,6 +379,8 @@ final class PhotoWidgetManager {
     func removePhotoWidget(id: UUID) {
         PhotoWidgetStore.shared.remove(id: id)
         if let win = photoWindows.removeValue(forKey: id) {
+            (win.contentView as? PhotoWidgetView)?.releaseDecodedImage()
+            win.isReleasedWhenClosed = false
             win.orderOut(nil)
             win.contentView = nil
             win.close()
@@ -388,7 +389,10 @@ final class PhotoWidgetManager {
 
     func hideAll() {
         arePhotosHidden = true
-        photoWindows.values.forEach { $0.orderOut(nil) }
+        for win in photoWindows.values {
+            (win.contentView as? PhotoWidgetView)?.releaseDecodedImage()
+            win.orderOut(nil)
+        }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: PhotoWidgetStore.photosChangedNotification, object: nil)
         }
@@ -398,6 +402,7 @@ final class PhotoWidgetManager {
         arePhotosHidden = false
         for win in photoWindows.values {
             win.orderFrontRegardless()
+            (win.contentView as? PhotoWidgetView)?.reloadImageIfNeeded()
         }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: PhotoWidgetStore.photosChangedNotification, object: nil)
@@ -419,6 +424,7 @@ final class PhotoWidgetManager {
             let clamped = PositionManager.shared.clampToScreens(origin: win.frame.origin, size: win.frame.size)
             if clamped != win.frame.origin {
                 win.setFrameOrigin(clamped)
+                (win.contentView as? PhotoWidgetView)?.syncOrigin(clamped)
                 if var item = PhotoWidgetStore.shared.item(for: id) {
                     item.x = Double(clamped.x)
                     item.y = Double(clamped.y)
@@ -430,31 +436,37 @@ final class PhotoWidgetManager {
 
     private func spawnWindow(for item: PhotoWidgetItem, hidden: Bool) {
         if let existing = photoWindows[item.id] {
-            if !hidden { existing.orderFrontRegardless() }
+            if !hidden {
+                existing.orderFrontRegardless()
+                (existing.contentView as? PhotoWidgetView)?.reloadImageIfNeeded()
+            }
             return
         }
         guard let factory = windowFactory else { return }
-        let view = PhotoWidgetView(frame: NSRect(origin: .zero, size: item.frame.size), item: item)
+        let view = PhotoWidgetView(frame: NSRect(origin: .zero, size: item.frame.size), item: item, initiallyHidden: hidden)
         let win = factory(item.frame, view)
         if hidden {
+            view.releaseDecodedImage()
             win.orderOut(nil)
         }
         photoWindows[item.id] = win
     }
 
     static func imageDimensions(at url: URL) -> CGSize? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let pxW = props[kCGImagePropertyPixelWidth] as? CGFloat,
-              let pxH = props[kCGImagePropertyPixelHeight] as? CGFloat,
-              pxW > 0, pxH > 0 else {
-            return nil
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let pxW = props[kCGImagePropertyPixelWidth] as? CGFloat,
+                  let pxH = props[kCGImagePropertyPixelHeight] as? CGFloat,
+                  pxW > 0, pxH > 0 else {
+                return nil
+            }
+            // Orientations 5...8 swap pixel width and height
+            if let orientation = props[kCGImagePropertyOrientation] as? Int, orientation >= 5 && orientation <= 8 {
+                return CGSize(width: pxH, height: pxW)
+            }
+            return CGSize(width: pxW, height: pxH)
         }
-        // Orientations 5...8 swap pixel width and height
-        if let orientation = props[kCGImagePropertyOrientation] as? Int, orientation >= 5 && orientation <= 8 {
-            return CGSize(width: pxH, height: pxW)
-        }
-        return CGSize(width: pxW, height: pxH)
     }
 
     static func isSupportedImageURL(_ url: URL) -> Bool {
@@ -469,20 +481,35 @@ final class PhotoWidgetManager {
 // MARK: - Photo Widget View (Pure Borderless Image, Zero Hover Chrome)
 
 class PhotoWidgetView: BaseWidgetView {
+    private static let decodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.customER.photoDecode"
+        queue.maxConcurrentOperationCount = 3
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
     let itemID: UUID
     private var item: PhotoWidgetItem
     private var loadGeneration: Int = 0
+    private var hasDecodedImage: Bool = false
+    private var didAttemptDecode: Bool = false
+    private var lastDecodedScale: CGFloat = 0
+    private weak var pendingDecodeOp: Operation?
+    private weak var observedWindow: NSWindow?
 
     private let imageHostView = NSView()
     private let placeholderLabel = NSTextField()
     private let dropHighlightLayer = CALayer()
 
     private var isResizing = false
+    private var didResizeDuringDrag = false
+    private var didFreeResizeDuringDrag = false
     private var didMoveDuringDrag = false
     private var dragStartScreen: NSPoint = .zero
     private var initialWindowFrame: NSRect = .zero
 
-    init(frame: NSRect, item: PhotoWidgetItem) {
+    init(frame: NSRect, item: PhotoWidgetItem, initiallyHidden: Bool = false) {
         self.itemID = item.id
         self.item = item
         super.init(frame: frame, widgetKey: "photo_\(item.id.uuidString)")
@@ -490,10 +517,108 @@ class PhotoWidgetView: BaseWidgetView {
         registerForDraggedTypes([.fileURL])
         build()
         applyVisualStyle()
-        reloadImage()
+        if !initiallyHidden {
+            reloadImage()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        pendingDecodeOp?.cancel()
+        removeWindowObservers()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeWindowObservers()
+        if newWindow == nil {
+            releaseDecodedImage()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let win = window else {
+            releaseDecodedImage()
+            return
+        }
+        registerWindowObservers(for: win)
+        DispatchQueue.main.async { [weak self] in
+            self?.syncVisibilityState()
+        }
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true && !didAttemptDecode {
+            reloadImage()
+        }
+    }
+
+    private func registerWindowObservers(for win: NSWindow) {
+        removeWindowObservers()
+        observedWindow = win
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWindowVisibilityChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+        nc.addObserver(self, selector: #selector(handleWindowWillClose), name: NSWindow.willCloseNotification, object: win)
+        nc.addObserver(self, selector: #selector(handleBackingPropertiesChanged), name: NSWindow.didChangeBackingPropertiesNotification, object: win)
+    }
+
+    private func removeWindowObservers() {
+        guard let win = observedWindow else { return }
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: win)
+        nc.removeObserver(self, name: NSWindow.willCloseNotification, object: win)
+        nc.removeObserver(self, name: NSWindow.didChangeBackingPropertiesNotification, object: win)
+        observedWindow = nil
+    }
+
+    @objc private func handleWindowVisibilityChanged() {
+        syncVisibilityState()
+    }
+
+    @objc private func handleWindowWillClose() {
+        releaseDecodedImage()
+    }
+
+    @objc private func handleBackingPropertiesChanged() {
+        guard window?.isVisible == true else { return }
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        if abs(scale - lastDecodedScale) > 0.01 {
+            reloadImage()
+        }
+    }
+
+    private func syncVisibilityState() {
+        if window?.isVisible == true {
+            reloadImageIfNeeded()
+        } else {
+            releaseDecodedImage()
+        }
+    }
+
+    func syncOrigin(_ origin: NSPoint) {
+        item.x = Double(origin.x)
+        item.y = Double(origin.y)
+    }
+
+    func releaseDecodedImage() {
+        loadGeneration += 1
+        pendingDecodeOp?.cancel()
+        pendingDecodeOp = nil
+        hasDecodedImage = false
+        didAttemptDecode = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageHostView.layer?.contents = nil
+        CATransaction.commit()
+    }
+
+    func reloadImageIfNeeded() {
+        guard !hasDecodedImage && !didAttemptDecode else { return }
+        reloadImage()
+    }
 
     private func build() {
         imageHostView.wantsLayer = true
@@ -567,17 +692,24 @@ class PhotoWidgetView: BaseWidgetView {
     private func reloadImage() {
         loadGeneration += 1
         let gen = loadGeneration
-        let path = item.imagePath
-        let targetSize = bounds.size
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        didAttemptDecode = true
+        pendingDecodeOp?.cancel()
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let path = item.imagePath
+        let inset: CGFloat = item.showBorder ? 3.0 : 0.0
+        let targetW = max(1.0, bounds.width - inset * 2.0)
+        let targetH = max(1.0, bounds.height - inset * 2.0)
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let maxPx = max(64.0, ceil(max(targetW, targetH) * scale))
+
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let op = op, !op.isCancelled else { return }
             var decodedCGImage: CGImage?
             autoreleasepool {
                 let url = URL(fileURLWithPath: path)
                 if FileManager.default.fileExists(atPath: url.path),
                    let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
-                    let maxPx = max(64.0, ceil(max(targetSize.width, targetSize.height) * scale * 1.25))
                     let options: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceShouldCacheImmediately: true,
@@ -587,14 +719,27 @@ class PhotoWidgetView: BaseWidgetView {
                     decodedCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
                 }
             }
+            guard !op.isCancelled else { return }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self = self, gen == self.loadGeneration else { return }
+                guard self.window?.isVisible != false, !PhotoWidgetManager.shared.arePhotosHidden else {
+                    self.hasDecodedImage = false
+                    self.didAttemptDecode = false
+                    return
+                }
+                self.lastDecodedScale = scale
+                self.hasDecodedImage = (decodedCGImage != nil)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 self.imageHostView.layer?.contentsScale = scale
                 self.imageHostView.layer?.contents = decodedCGImage
+                CATransaction.commit()
                 self.placeholderLabel.isHidden = (decodedCGImage != nil)
             }
         }
+        pendingDecodeOp = op
+        Self.decodeQueue.addOperation(op)
     }
 
     // MARK: - Mouse Move & Silent Corner Resize
@@ -609,6 +754,8 @@ class PhotoWidgetView: BaseWidgetView {
         dragStartScreen = NSEvent.mouseLocation
         initialWindowFrame = w.frame
         didMoveDuringDrag = false
+        didResizeDuringDrag = false
+        didFreeResizeDuringDrag = false
         isResizing = isInResizeZone(pt)
     }
 
@@ -624,7 +771,9 @@ class PhotoWidgetView: BaseWidgetView {
             let rawW = initialWindowFrame.width + dx
             let rawH = initialWindowFrame.height - dy
 
-            let freeMode = event.modifierFlags.contains(.shift) || item.preset == .free
+            let shiftHeld = event.modifierFlags.contains(.shift)
+            if shiftHeld { didFreeResizeDuringDrag = true }
+            let freeMode = shiftHeld || item.preset == .free
             let activeRatio: CGFloat? = freeMode ? nil : item.preset.ratio
 
             let proposedSize: NSSize
@@ -644,7 +793,10 @@ class PhotoWidgetView: BaseWidgetView {
                 width: finalSize.width,
                 height: finalSize.height
             )
-            w.setFrame(newFrame, display: true)
+            if newFrame != w.frame {
+                didResizeDuringDrag = true
+                w.setFrame(newFrame, display: true)
+            }
             return
         }
 
@@ -659,7 +811,12 @@ class PhotoWidgetView: BaseWidgetView {
 
         if isResizing {
             isResizing = false
-            if event.modifierFlags.contains(.shift) && item.preset != .free {
+            let resized = didResizeDuringDrag
+            let usedFree = didFreeResizeDuringDrag || event.modifierFlags.contains(.shift)
+            didResizeDuringDrag = false
+            didFreeResizeDuringDrag = false
+            guard resized else { return }
+            if usedFree && item.preset != .free {
                 item.aspectPreset = PhotoAspectPreset.free.rawValue
             }
             item.frame = w.frame
@@ -896,5 +1053,13 @@ class PhotoWidgetView: BaseWidgetView {
         guard let url = firstDraggedImageURL(from: sender) else { return false }
         applyImageURL(url)
         return true
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        dropHighlightLayer.isHidden = true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        dropHighlightLayer.isHidden = true
     }
 }

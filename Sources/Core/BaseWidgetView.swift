@@ -12,6 +12,7 @@ class BaseWidgetView: NSView {
         self.widgetKey = widgetKey
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.cornerRadius = kRadius
         layer?.borderWidth = 0
         layer?.borderColor = NSColor.clear.cgColor
@@ -21,6 +22,11 @@ class BaseWidgetView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    // Container widgets draw entirely through CALayer properties and child views;
+    // returning true here avoids allocating an unused CG raster backing store per widget.
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {}
+
     deinit {
         NotificationCenter.default.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
@@ -28,11 +34,32 @@ class BaseWidgetView: NSView {
     }
 
     private func registerThemeObservers() {
-        NotificationCenter.default.addObserver(self, selector: #selector(handleThemeNotification), name: ThemeManager.notifName, object: nil)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(handleThemeNotification), name: ThemeManager.notifName, object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLocalThemeNotification),
+            name: ThemeManager.notifName,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleDistributedThemeNotification(_:)),
+            name: ThemeManager.notifName,
+            object: nil
+        )
     }
 
-    @objc private func handleThemeNotification() {
+    @objc private func handleLocalThemeNotification() {
+        scheduleThemeApply()
+    }
+
+    @objc private func handleDistributedThemeNotification(_ notif: Notification) {
+        if let origin = notif.object as? String, origin == ThemeManager.processOriginTag {
+            return
+        }
+        scheduleThemeApply()
+    }
+
+    private func scheduleThemeApply() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             CATransaction.begin()
@@ -44,7 +71,6 @@ class BaseWidgetView: NSView {
             self.layer?.borderWidth = 0
             self.applyTheme(preset: preset)
             CATransaction.commit()
-            self.needsDisplay = true
         }
     }
 
@@ -56,7 +82,8 @@ class BaseWidgetView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard allowWindowDrag else { super.mouseDown(with: event); return }
         let pt = convert(event.locationInWindow, from: nil)
-        if let hit = hitTest(pt), hit is NSButton || hit is NSTextField && (hit as! NSTextField).isEditable {
+        if let hit = hitTest(pt),
+           hit is NSButton || ((hit as? NSTextField)?.isEditable == true) {
             super.mouseDown(with: event)
             return
         }
@@ -78,9 +105,11 @@ class BaseWidgetView: NSView {
         guard allowWindowDrag else { super.mouseUp(with: event); return }
         if dragActive {
             dragActive = false
-            if let w = window {
+            if let w = window, w.frame.origin != initialWinOrigin {
                 PositionManager.shared.savePosition(key: widgetKey, origin: w.frame.origin)
             }
+        } else {
+            super.mouseUp(with: event)
         }
     }
 }

@@ -10,6 +10,7 @@ final class TutuSyncServer {
     private var listener: NWListener?
     private var cloudTimer: Timer?
     private var isSleeping = false
+    private var observersRegistered = false
 
     // All mutable sync metadata is isolated to `stateQueue` to prevent data races.
     private let stateQueue = DispatchQueue(label: "com.customER.sync.state")
@@ -18,29 +19,60 @@ final class TutuSyncServer {
     private var _syncVersion: Int = 1
     private var _lastAppliedPhoneVersion: Int = -1
     private var _lastEtag: String = ""
+    private var _apiToken: String?
+    private var _isPullInFlight = false
     private var pendingPushWorkItem: DispatchWorkItem?
 
     private static let apiTokenAccount = "sync.lan.api_token"
     private static let gistIdAccount = "sync.github.gist_id"
     private static let gistTokenAccount = "sync.github.gist_token"
+    private static let headerSeparator = Data("\r\n\r\n".utf8)
+    private static let maxHeaderBytes = 16 * 1024
+    private static let maxBodyBytes = 512 * 1024
+    private static let connectionTimeoutSeconds: TimeInterval = 10.0
+
+    private lazy var cloudSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 8.0
+        cfg.timeoutIntervalForResource = 12.0
+        return URLSession(configuration: cfg)
+    }()
+
+    deinit {
+        cloudTimer?.invalidate()
+        pendingPushWorkItem?.cancel()
+        listener?.cancel()
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
 
     /// Random 32-char hex token required on all LAN API requests (`/api/state`, `/api/mutate`).
-    lazy var apiToken: String = {
-        if let existing = KeychainHelper.load(account: Self.apiTokenAccount), !existing.isEmpty {
-            return existing
+    var apiToken: String {
+        stateQueue.sync {
+            if let existing = _apiToken { return existing }
+            if let existing = KeychainHelper.load(account: Self.apiTokenAccount), !existing.isEmpty {
+                _apiToken = existing
+                return existing
+            }
+            if let fallback = UserDefaults.standard.string(forKey: "customer_lan_api_token"), !fallback.isEmpty {
+                _ = KeychainHelper.save(fallback, account: Self.apiTokenAccount)
+                _apiToken = fallback
+                return fallback
+            }
+            var bytes = [UInt8](repeating: 0, count: 16)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            let token = bytes.map { String(format: "%02x", $0) }.joined()
+            if !KeychainHelper.save(token, account: Self.apiTokenAccount) {
+                UserDefaults.standard.set(token, forKey: "customer_lan_api_token")
+            }
+            _apiToken = token
+            return token
         }
-        if let fallback = UserDefaults.standard.string(forKey: "customer_lan_api_token"), !fallback.isEmpty {
-            _ = KeychainHelper.save(fallback, account: Self.apiTokenAccount)
-            return fallback
-        }
-        var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let token = bytes.map { String(format: "%02x", $0) }.joined()
-        if !KeychainHelper.save(token, account: Self.apiTokenAccount) {
-            UserDefaults.standard.set(token, forKey: "customer_lan_api_token")
-        }
-        return token
-    }()
+    }
 
     /// Optional cloud sync credentials loaded exclusively from macOS Keychain or local `sync.json`
     /// (`~/Library/Application Support/CustomER/sync.json`). Never hardcoded in source.
@@ -50,6 +82,7 @@ final class TutuSyncServer {
             return (id, tok)
         }
         let fileURL = AppPaths.file("sync.json")
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         if let data = try? Data(contentsOf: fileURL),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
            let id = json["gist_id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
@@ -64,27 +97,32 @@ final class TutuSyncServer {
     }
 
     func getLanIP() -> String {
-        var address = "127.0.0.1"
+        var fallbackAddress: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        if getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr {
-            for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
-                let interface = ptr.pointee
-                guard interface.ifa_addr.pointee.sa_family == UInt8(AF_INET) else { continue }
-                let name = String(cString: interface.ifa_name)
-                if name == "en0" || name == "en1" {
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
-                                &hostname, socklen_t(hostname.count), nil, socklen_t(0), NI_NUMERICHOST)
-                    let candidate = String(cString: hostname)
-                    if !candidate.isEmpty && !candidate.hasPrefix("127.") {
-                        address = candidate
-                        break
-                    }
-                }
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return "127.0.0.1" }
+        defer { freeifaddrs(ifaddr) }
+
+        for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
+            let interface = ptr.pointee
+            let flags = interface.ifa_flags
+            guard (flags & UInt32(IFF_UP)) != 0, (flags & UInt32(IFF_LOOPBACK)) == 0,
+                  let addr = interface.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: interface.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                              &hostname, socklen_t(hostname.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 else { continue }
+            let candidate = String(cString: hostname)
+            guard !candidate.isEmpty, !candidate.hasPrefix("127."), !candidate.hasPrefix("169.254.") else { continue }
+            if name == "en0" || name == "en1" {
+                return candidate
             }
-            freeifaddrs(ifaddr)
+            if fallbackAddress == nil {
+                fallbackAddress = candidate
+            }
         }
-        return address
+        return fallbackAddress ?? "127.0.0.1"
     }
 
     func pairingURL() -> String {
@@ -101,6 +139,16 @@ final class TutuSyncServer {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
                 let nwListener = try NWListener(using: params, on: 4321)
+                nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
+                    if case .failed = state {
+                        nwListener?.cancel()
+                        DispatchQueue.main.async {
+                            if self?.listener === nwListener {
+                                self?.listener = nil
+                            }
+                        }
+                    }
+                }
                 nwListener.newConnectionHandler = { [weak self] conn in
                     self?.handleConnection(conn)
                 }
@@ -111,15 +159,18 @@ final class TutuSyncServer {
             }
         }
 
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(onWillSleep), name: NSWorkspace.willSleepNotification, object: nil
-        )
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(onDidWake), name: NSWorkspace.didWakeNotification, object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(onThemeChanged), name: ThemeManager.notifName, object: nil
-        )
+        if !observersRegistered {
+            observersRegistered = true
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(onWillSleep), name: NSWorkspace.willSleepNotification, object: nil
+            )
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(onDidWake), name: NSWorkspace.didWakeNotification, object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(onThemeChanged), name: ThemeManager.notifName, object: nil
+            )
+        }
 
         startCloudTimerIfConfigured()
     }
@@ -146,10 +197,12 @@ final class TutuSyncServer {
         // preserve any offline phone edits before pushing local Mac changes.
         bootstrapCloudSync()
         // 15s polling with ETag + sleep pause avoids GitHub rate limits and battery drain.
-        cloudTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             guard let self = self, !self.isSleeping else { return }
             self.pullStateFromCloud()
         }
+        timer.tolerance = 3.0
+        cloudTimer = timer
     }
 
     private func bootstrapCloudSync() {
@@ -161,18 +214,20 @@ final class TutuSyncServer {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        cloudSession.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             guard error == nil,
                   let httpResp = response as? HTTPURLResponse,
                   httpResp.statusCode == 200,
-                  let data = data,
-                  let gistJson = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let data = data else { return }
+
+            guard let gistJson = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let files = gistJson["files"] as? [String: Any],
                   let fileObj = files["tututodo_state.json"] as? [String: Any],
                   let contentStr = fileObj["content"] as? String,
                   let contentData = contentStr.data(using: .utf8),
                   let json = (try? JSONSerialization.jsonObject(with: contentData)) as? [String: Any] else {
+                // Gist exists and responded 200 OK without a valid state file; seed initial Mac state.
                 self.pushStateToCloud(debounce: 0)
                 return
             }
@@ -243,8 +298,10 @@ final class TutuSyncServer {
         req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
         req.httpBody = bodyData
         req.timeoutInterval = 8.0
-        URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
-            if let http = response as? HTTPURLResponse,
+        cloudSession.dataTask(with: req) { [weak self] _, response, error in
+            if error == nil,
+               let http = response as? HTTPURLResponse,
+               http.statusCode == 200,
                let etag = http.value(forHTTPHeaderField: "ETag") {
                 self?.stateQueue.async { self?._lastEtag = etag }
             }
@@ -282,6 +339,13 @@ final class TutuSyncServer {
         guard let cfg = loadCloudConfig(),
               let url = URL(string: "https://api.github.com/gists/\(cfg.gistId)") else { return }
 
+        let canStart: Bool = stateQueue.sync {
+            guard !_isPullInFlight else { return false }
+            _isPullInFlight = true
+            return true
+        }
+        guard canStart else { return }
+
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
@@ -293,10 +357,14 @@ final class TutuSyncServer {
         }
         req.timeoutInterval = 6.0
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self, error == nil,
+        cloudSession.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            defer { self.stateQueue.async { self._isPullInFlight = false } }
+
+            guard error == nil,
                   let httpResp = response as? HTTPURLResponse else { return }
             if httpResp.statusCode == 304 { return }
+            guard httpResp.statusCode == 200 else { return }
             if let newEtag = httpResp.value(forHTTPHeaderField: "ETag") {
                 self.stateQueue.async { self._lastEtag = newEtag }
             }
@@ -332,34 +400,72 @@ final class TutuSyncServer {
 
     // MARK: - Embedded Local HTTP Server
     private func handleConnection(_ conn: NWConnection) {
+        let timeoutWork = DispatchWorkItem { [weak conn] in
+            conn?.cancel()
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .failed, .cancelled:
+                timeoutWork.cancel()
+            default:
+                break
+            }
+        }
+        netQueue.asyncAfter(deadline: .now() + Self.connectionTimeoutSeconds, execute: timeoutWork)
         conn.start(queue: netQueue)
-        receiveFullRequest(conn: conn, accumulated: Data())
+        receiveFullRequest(conn: conn, accumulated: Data(), timeoutWork: timeoutWork)
     }
 
-    private func receiveFullRequest(conn: NWConnection, accumulated: Data) {
+    private func receiveFullRequest(conn: NWConnection, accumulated: Data, timeoutWork: DispatchWorkItem) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { conn.cancel(); return }
+            guard let self = self else {
+                timeoutWork.cancel()
+                conn.cancel()
+                return
+            }
             var buffer = accumulated
             if let d = data { buffer.append(d) }
-            if let sepRange = buffer.range(of: Data("\r\n\r\n".utf8)) {
+            if let sepRange = buffer.range(of: Self.headerSeparator) {
+                if sepRange.lowerBound > Self.maxHeaderBytes {
+                    timeoutWork.cancel()
+                    conn.cancel()
+                    return
+                }
                 let headerData = buffer.subdata(in: 0..<sepRange.lowerBound)
-                let bodyData = buffer.subdata(in: sepRange.upperBound..<buffer.count)
+                var bodyData = buffer.subdata(in: sepRange.upperBound..<buffer.count)
                 let headerStr = String(data: headerData, encoding: .utf8) ?? ""
                 var contentLength = 0
                 for line in headerStr.components(separatedBy: "\r\n") {
                     if line.lowercased().hasPrefix("content-length:") {
                         let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                        contentLength = min(Int(val) ?? 0, 512 * 1024)
+                        if let parsed = Int(val) {
+                            if parsed > Self.maxBodyBytes {
+                                timeoutWork.cancel()
+                                self.sendResponse(conn: conn, status: "413 Payload Too Large", contentType: "text/plain", body: Data("Payload Too Large".utf8))
+                                return
+                            }
+                            contentLength = max(0, parsed)
+                        }
                     }
                 }
-                if bodyData.count < contentLength && !isComplete && error == nil {
-                    self.receiveFullRequest(conn: conn, accumulated: buffer)
+                if bodyData.count < contentLength {
+                    if !isComplete && error == nil {
+                        self.receiveFullRequest(conn: conn, accumulated: buffer, timeoutWork: timeoutWork)
+                    } else {
+                        timeoutWork.cancel()
+                        conn.cancel()
+                    }
                     return
                 }
+                timeoutWork.cancel()
+                if contentLength > 0 && bodyData.count > contentLength {
+                    bodyData = bodyData.prefix(contentLength)
+                }
                 self.routeRequest(conn: conn, headerStr: headerStr, bodyData: bodyData)
-            } else if !isComplete && error == nil && buffer.count < 65536 {
-                self.receiveFullRequest(conn: conn, accumulated: buffer)
+            } else if !isComplete && error == nil && buffer.count < Self.maxHeaderBytes {
+                self.receiveFullRequest(conn: conn, accumulated: buffer, timeoutWork: timeoutWork)
             } else {
+                timeoutWork.cancel()
                 conn.cancel()
             }
         }
@@ -463,7 +569,8 @@ final class TutuSyncServer {
         }
 
         if method == "GET" && pathOnly == "/api/state" {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { conn.cancel(); return }
                 let data = self.buildStateJSON()
                 self.sendResponse(conn: conn, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
             }
@@ -481,7 +588,8 @@ final class TutuSyncServer {
         if method == "POST" && pathOnly == "/api/mutate" {
             let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] ?? [:]
             let type = (json["type"] as? String) ?? ""
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { conn.cancel(); return }
                 let store = ReminderStore.shared
                 switch type {
                 case "ADD_REMINDER":
@@ -667,7 +775,10 @@ h1 { font-size: 18px; font-weight: 700; }
     const r = document.documentElement.style;
     if (t.bgColor) { r.setProperty('--bg', t.bgColor); document.getElementById('metaTheme').content = t.bgColor; }
     if (t.textColor) r.setProperty('--text', t.textColor);
-    if (t.fontName) r.setProperty('--font', `'${t.fontName}', monospace, sans-serif`);
+    if (t.fontName) {
+      const safeFont = String(t.fontName).replace(/['";\\]/g, '');
+      if (safeFont) r.setProperty('--font', `'${safeFont}', monospace, sans-serif`);
+    }
   }
 
   function render() {

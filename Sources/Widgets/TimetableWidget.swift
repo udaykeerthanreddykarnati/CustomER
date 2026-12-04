@@ -2,13 +2,13 @@ import AppKit
 import Foundation
 
 // MARK: - 12. TIMETABLE WIDGET (Generalized Defaults + Optional JSON Override)
-struct TimetableSlot: Codable {
+struct TimetableSlot: Codable, Equatable {
     var startCol: Int // Column index in `headers` (1-based; column 0 is "Day")
     var span: Int     // Number of consecutive columns this class/block occupies
     var code: String  // Short display label (e.g. "MATH", "CS LAB")
 }
 
-struct TimetableConfig: Codable {
+struct TimetableConfig: Codable, Equatable {
     var days: [String]
     var headers: [String]
     var breakColumns: [Int]
@@ -91,13 +91,10 @@ struct TimetableConfig: Codable {
     }
 }
 
-class TimetableWidgetView: BaseWidgetView {
-    private let titleLabel = NSTextField()
-    private let cardView   = NSView()
-    private var config = TimetableConfig.load()
-    private var lastRenderedBoundsSize: NSSize = .zero
-
-    private let fallbackPalette: [NSColor] = [
+// MARK: - Single-Layer Timetable Grid Renderer (Zero Subview/CALayer Overhead When Hidden)
+private final class TimetableGridView: NSView {
+    private static let darkSlateText = NSColor(hex: "#0F172A") ?? .black
+    private static let fallbackPalette: [NSColor] = [
         NSColor(srgbRed: 0.85, green: 0.88, blue: 0.98, alpha: 0.92),
         NSColor(srgbRed: 0.84, green: 0.93, blue: 0.86, alpha: 0.92),
         NSColor(srgbRed: 0.92, green: 0.86, blue: 0.98, alpha: 0.92),
@@ -107,43 +104,12 @@ class TimetableWidgetView: BaseWidgetView {
         NSColor(srgbRed: 0.97, green: 0.84, blue: 0.92, alpha: 0.92)
     ]
 
-    init(frame: NSRect) {
-        super.init(frame: frame, widgetKey: "timetable")
-        build()
-        setupDailyRefresh()
-    }
-    required init?(coder: NSCoder) { fatalError() }
+    var config: TimetableConfig?
+    var todayName: String = ""
 
-    private func setupDailyRefresh() {
-        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSCalendarDayChanged, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onDayChanged), name: NSWorkspace.didWakeNotification, object: nil)
-    }
+    override var isFlipped: Bool { true }
 
-    @objc private func onDayChanged() {
-        DispatchQueue.main.async {
-            self.config = TimetableConfig.load()
-            self.renderGrid()
-        }
-    }
-
-    private func build() {
-        titleLabel.stringValue = "TIMETABLE"
-        titleLabel.font = dynamicFont(size: 13, weight: .bold)
-        titleLabel.textColor = kText
-        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.backgroundColor = .clear
-        addSubview(titleLabel)
-
-        cardView.wantsLayer = true
-        cardView.layer?.cornerRadius = kRadius / 2
-        cardView.layer?.backgroundColor = kSurface.cgColor
-        cardView.layer?.borderWidth = kBorderWidth
-        cardView.layer?.borderColor = kBorder.cgColor
-        addSubview(cardView)
-
-        renderGrid()
-    }
-
-    private func getMergedItems(for dayName: String) -> [TimetableSlot] {
+    private func getMergedItems(for dayName: String, in config: TimetableConfig) -> [TimetableSlot] {
         guard let items = config.schedule[dayName] else { return [] }
         var result: [TimetableSlot] = []
         for item in items {
@@ -156,119 +122,258 @@ class TimetableWidgetView: BaseWidgetView {
         return result
     }
 
-    private func colorForSubject(_ code: String) -> NSColor {
+    private func colorForSubject(_ code: String, in config: TimetableConfig) -> NSColor {
         let key = code.uppercased()
         if let hex = config.subjectColors?[key], let c = NSColor(hex: hex) {
             return c.withAlphaComponent(0.92)
         }
         // Deterministic pastel color for any custom subject code
         let hash = key.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return fallbackPalette[abs(hash) % fallbackPalette.count]
+        return Self.fallbackPalette[abs(hash) % Self.fallbackPalette.count]
     }
 
-    private func renderGrid() {
-        cardView.subviews.forEach { $0.removeFromSuperview() }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let config = config,
+              !config.days.isEmpty,
+              config.headers.count >= 2,
+              bounds.width > 0,
+              bounds.height > 0 else { return }
 
-        let boundsW = cardView.bounds.width > 0 ? cardView.bounds.width : 500
-        let boundsH = cardView.bounds.height > 0 ? cardView.bounds.height : 184
-
+        let boundsW = bounds.width
+        let boundsH = bounds.height
         let numRows = CGFloat(config.days.count + 1)
         let rowH = boundsH / numRows
 
         let breakSet = Set(config.breakColumns)
         let weights: [CGFloat] = config.headers.indices.map { breakSet.contains($0) ? 0.30 : 1.0 }
         let totalWeight = weights.reduce(0, +)
+        guard totalWeight > 0 else { return }
+
         var colX: [CGFloat] = [0]
+        colX.reserveCapacity(weights.count + 1)
         for w in weights {
-            colX.append(colX.last! + (w / totalWeight) * boundsW)
+            colX.append((colX.last ?? 0) + (w / totalWeight) * boundsW)
         }
 
-        let todayName = AppDateFormatters.weekdayFull.string(from: Date())
+        let centerPara = NSMutableParagraphStyle()
+        centerPara.alignment = .center
+        centerPara.lineBreakMode = .byClipping
 
-        // 1. Header Row
+        func drawCentered(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
+            guard rect.width > 0, rect.height > 0 else { return }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: centerPara
+            ]
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            let textSize = attrStr.size()
+            let visualMidFromTop = (font.ascender - font.capHeight) + (font.capHeight / 2.0)
+            let y = rect.minY + (rect.height / 2.0) - visualMidFromTop
+            let drawRect = NSRect(
+                x: rect.minX,
+                y: round(y * 2.0) / 2.0,
+                width: rect.width,
+                height: ceil(textSize.height) + 2.0
+            )
+            attrStr.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+
+        // 1. Break columns background
+        let breakFill = kDim.withAlphaComponent(0.08)
+        breakFill.setFill()
+        for colIdx in config.breakColumns where colIdx >= 0 && colIdx < config.headers.count {
+            let bx1 = colX[colIdx], bw = colX[colIdx + 1] - bx1
+            NSRect(x: bx1, y: rowH, width: bw, height: boundsH - rowH).fill()
+        }
+
+        // 2. Header row text & divider
+        let headerFont = dynamicFont(size: 9.0, weight: .bold)
         for (i, hText) in config.headers.enumerated() {
-            let cellX = colX[i], cellW = colX[i + 1] - cellX, y = boundsH - rowH
+            let cellX = colX[i], cellW = colX[i + 1] - cellX
             var displayStr = hText
             if breakSet.contains(i) && cellW < 35, let first = hText.first {
                 displayStr = String(first)
             }
-            let label = createLabel(text: displayStr, size: 9.0, weight: .bold, color: kText, align: .center)
-            label.frame = NSRect(x: cellX, y: y + (rowH - 18) / 2, width: cellW, height: 18)
-            cardView.addSubview(label)
+            drawCentered(displayStr, in: NSRect(x: cellX, y: 0, width: cellW, height: rowH), font: headerFont, color: kText)
         }
 
-        let hDiv = NSView(frame: NSRect(x: 0, y: boundsH - rowH, width: boundsW, height: 1))
-        hDiv.wantsLayer = true; hDiv.layer?.backgroundColor = kBorder.cgColor
-        cardView.addSubview(hDiv)
-
-        // 2. Break Columns
-        for colIdx in config.breakColumns where colIdx < config.headers.count {
-            let bx1 = colX[colIdx], bw = colX[colIdx + 1] - bx1
-            let breakBg = NSView(frame: NSRect(x: bx1, y: 0, width: bw, height: boundsH - rowH))
-            breakBg.wantsLayer = true; breakBg.layer?.backgroundColor = kDim.withAlphaComponent(0.08).cgColor
-            cardView.addSubview(breakBg)
-        }
+        kBorder.setFill()
+        NSRect(x: 0, y: rowH - 1.0, width: boundsW, height: 1.0).fill()
 
         // 3. Days & Classes
         let tileTextColor = (ThemeManager.shared.currentPreset == .glass || ThemeManager.shared.currentTextColor == .white)
-            ? (NSColor(hex: "#0F172A") ?? .black)
+            ? Self.darkSlateText
             : kText
+        let dayFont = dynamicFont(size: 10, weight: .bold)
+        let todayFont = dynamicFont(size: 10, weight: .black)
+        let tileSingleFont = dynamicFont(size: 10, weight: .bold)
+        let tileSpanFont = dynamicFont(size: 11, weight: .bold)
+        let tileBorderColor = kBorder.withAlphaComponent(0.5)
+        let rowDividerColor = kBorder.withAlphaComponent(0.20)
+        let todayHighlightColor = kAccent.withAlphaComponent(0.15)
 
         for (rowIdx, dayName) in config.days.enumerated() {
-            let y = boundsH - CGFloat(rowIdx + 2) * rowH
+            let y = CGFloat(rowIdx + 1) * rowH
             let isToday = (dayName.caseInsensitiveCompare(todayName) == .orderedSame)
 
             if isToday {
-                let rowHighlight = NSView(frame: NSRect(x: 0, y: y, width: boundsW, height: rowH))
-                rowHighlight.wantsLayer = true; rowHighlight.layer?.backgroundColor = kAccent.withAlphaComponent(0.15).cgColor
-                cardView.addSubview(rowHighlight)
+                todayHighlightColor.setFill()
+                NSRect(x: 0, y: y, width: boundsW, height: rowH).fill()
             }
 
             let dayX = colX[0], dayW = colX[1] - dayX
-            let dLabel = createLabel(text: dayName, size: 10, weight: isToday ? .black : .bold, color: isToday ? kAccent : kText, align: .center)
-            dLabel.frame = NSRect(x: dayX + 2, y: y + (rowH - 16) / 2, width: dayW - 4, height: 16)
-            cardView.addSubview(dLabel)
+            drawCentered(
+                dayName,
+                in: NSRect(x: dayX + 2, y: y, width: max(0, dayW - 4), height: rowH),
+                font: isToday ? todayFont : dayFont,
+                color: isToday ? kAccent : kText
+            )
 
-            for item in getMergedItems(for: dayName) {
-                guard item.startCol >= 1, item.startCol + item.span < colX.count else { continue }
+            for item in getMergedItems(for: dayName, in: config) {
+                guard item.startCol >= 1, item.span >= 1, item.startCol + item.span < colX.count else { continue }
                 let cx1 = colX[item.startCol], cx2 = colX[item.startCol + item.span], cw = cx2 - cx1
+                let boxRect = NSRect(x: cx1 + 2, y: y + 2, width: max(0, cw - 4), height: max(0, rowH - 4))
+                guard boxRect.width > 1, boxRect.height > 1 else { continue }
 
-                let cellBox = NSView(frame: NSRect(x: cx1 + 2, y: y + 2, width: cw - 4, height: rowH - 4))
-                cellBox.wantsLayer = true; cellBox.layer?.cornerRadius = 4.0
-                cellBox.layer?.borderWidth = 1.0; cellBox.layer?.borderColor = kBorder.withAlphaComponent(0.5).cgColor
-                cellBox.layer?.backgroundColor = colorForSubject(item.code).cgColor
+                let fillPath = NSBezierPath(roundedRect: boxRect, xRadius: 4.0, yRadius: 4.0)
+                colorForSubject(item.code, in: config).setFill()
+                fillPath.fill()
 
-                let cLabel = createLabel(text: item.code, size: item.span > 1 ? 11 : 10, weight: .bold, color: tileTextColor, align: .center)
-                cLabel.tag = 100
-                cLabel.frame = NSRect(x: 0, y: (rowH - 4 - 16) / 2, width: cw - 4, height: 16)
-                cellBox.addSubview(cLabel)
-                cardView.addSubview(cellBox)
+                let strokePath = NSBezierPath(roundedRect: boxRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 3.5, yRadius: 3.5)
+                strokePath.lineWidth = 1.0
+                tileBorderColor.setStroke()
+                strokePath.stroke()
+
+                drawCentered(
+                    item.code,
+                    in: boxRect,
+                    font: item.span > 1 ? tileSpanFont : tileSingleFont,
+                    color: tileTextColor
+                )
             }
 
             if rowIdx < config.days.count - 1 {
-                let rDiv = NSView(frame: NSRect(x: 0, y: y, width: boundsW, height: 1))
-                rDiv.wantsLayer = true; rDiv.layer?.backgroundColor = kBorder.withAlphaComponent(0.20).cgColor
-                cardView.addSubview(rDiv)
+                rowDividerColor.setFill()
+                NSRect(x: 0, y: y + rowH - 1.0, width: boundsW, height: 1.0).fill()
+            }
+        }
+    }
+}
+
+class TimetableWidgetView: BaseWidgetView {
+    private let titleLabel = NSTextField()
+    private let cardView   = TimetableGridView()
+
+    init(frame: NSRect) {
+        super.init(frame: frame, widgetKey: "timetable")
+        build()
+        setupDailyRefresh()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWin = self.window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let win = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(onWindowOcclusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
             }
         }
     }
 
-    private func createLabel(text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor, align: NSTextAlignment) -> NSTextField {
-        let tf = NSTextField()
-        tf.stringValue = text; tf.font = dynamicFont(size: size, weight: weight); tf.textColor = color; tf.alignment = align
-        tf.isEditable = false; tf.isBordered = false; tf.backgroundColor = .clear
-        tf.cell?.usesSingleLineMode = true; tf.cell?.lineBreakMode = .byClipping
-        return tf
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true && cardView.config == nil {
+            loadAndRedraw(force: true)
+        }
+    }
+
+    @objc private func onWindowOcclusionChanged() {
+        syncVisibilityState()
+    }
+
+    private func syncVisibilityState() {
+        guard let win = self.window else { return }
+        if win.isVisible {
+            if cardView.config == nil {
+                loadAndRedraw(force: true)
+            } else {
+                let today = AppDateFormatters.weekdayFull.string(from: Date())
+                if today != cardView.todayName {
+                    cardView.todayName = today
+                    cardView.needsDisplay = true
+                }
+            }
+        } else {
+            // Release config and raster backing store whenever the timetable window is hidden.
+            cardView.config = nil
+            cardView.todayName = ""
+            cardView.layer?.contents = nil
+        }
+    }
+
+    private func setupDailyRefresh() {
+        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSCalendarDayChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onDayChanged), name: .NSSystemClockDidChange, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onDayChanged), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func onDayChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.window?.isVisible == true {
+                self.loadAndRedraw(force: false)
+            } else {
+                self.cardView.config = nil
+                self.cardView.todayName = ""
+                self.cardView.layer?.contents = nil
+            }
+        }
+    }
+
+    private func loadAndRedraw(force: Bool) {
+        let loaded = TimetableConfig.load()
+        let today = AppDateFormatters.weekdayFull.string(from: Date())
+        guard force || cardView.config != loaded || cardView.todayName != today else { return }
+        cardView.config = loaded
+        cardView.todayName = today
+        cardView.needsDisplay = true
+    }
+
+    private func build() {
+        titleLabel.stringValue = "TIMETABLE"
+        titleLabel.font = dynamicFont(size: 13, weight: .bold)
+        titleLabel.textColor = kText
+        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.drawsBackground = false; titleLabel.backgroundColor = .clear
+        addSubview(titleLabel)
+
+        cardView.wantsLayer = true
+        cardView.layer?.cornerRadius = kRadius / 2
+        cardView.layer?.backgroundColor = kSurface.cgColor
+        cardView.layer?.borderWidth = kBorderWidth
+        cardView.layer?.borderColor = kBorder.cgColor
+        cardView.layer?.masksToBounds = true
+        addSubview(cardView)
     }
 
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
         titleLabel.frame = NSRect(x: 14, y: h - 26, width: 200, height: 18)
-        cardView.frame   = NSRect(x: 10, y: 10, width: w - 20, height: h - 36)
-        if cardView.bounds.size != lastRenderedBoundsSize {
-            lastRenderedBoundsSize = cardView.bounds.size
-            renderGrid()
+        let cardFrame = NSRect(x: 10, y: 10, width: max(0, w - 20), height: max(0, h - 36))
+        if cardView.frame != cardFrame {
+            cardView.frame = cardFrame
+            if window?.isVisible == true && cardView.config != nil {
+                cardView.needsDisplay = true
+            }
         }
     }
 
@@ -279,6 +384,12 @@ class TimetableWidgetView: BaseWidgetView {
         cardView.layer?.borderWidth = preset.borderWidth
         titleLabel.textColor = ThemeManager.shared.currentTextColor
         titleLabel.font = dynamicFont(size: 13, weight: .bold)
-        renderGrid()
+        if window?.isVisible == true {
+            if cardView.config == nil {
+                loadAndRedraw(force: true)
+            } else {
+                cardView.needsDisplay = true
+            }
+        }
     }
 }

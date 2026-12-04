@@ -25,6 +25,7 @@ class GmailAtomParser: NSObject, XMLParserDelegate {
     @discardableResult
     func parse(xmlData: Data) -> Bool {
         let parser = XMLParser(data: xmlData)
+        parser.shouldResolveExternalEntities = false
         parser.delegate = self
         return parser.parse()
     }
@@ -74,6 +75,14 @@ class GmailAtomParser: NSObject, XMLParserDelegate {
 }
 
 class MailView: BaseWidgetView {
+    private struct DisplayState: Equatable {
+        let countText: String
+        let numSize: CGFloat
+        let badge: String
+        let sender: String
+        let subject: String
+    }
+
     private let titleLabel    = NSTextField()
     private let badgeLabel    = NSTextField()
     private let cardView      = NSView()
@@ -82,8 +91,12 @@ class MailView: BaseWidgetView {
     private let subjectLabel  = NSTextField()
 
     private var timer: Timer?
+    private var activeTask: URLSessionDataTask?
+    private var fetchGeneration: UInt64 = 0
     private var isSleeping = false
     private var lastFetchTime: Date = .distantPast
+    private var didCheckLegacyMigration = false
+    private var lastDisplayState: DisplayState?
 
     private static let emailAccount = "gmail.email"
     private static let passAccount  = "gmail.app_password"
@@ -91,25 +104,69 @@ class MailView: BaseWidgetView {
     init(frame: NSRect) {
         super.init(frame: frame, widgetKey: "mail")
         build()
-        updateMail()
-        startTimer()
+        setupObservers()
     }
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         timer?.invalidate()
+        activeTask?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let oldWin = self.window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: oldWin)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let win = self.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(onWindowOcclusionChanged), name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncVisibilityState()
+            }
+        }
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        if window?.isVisible == true && !isSleeping && timer == nil {
+            startPollingTimer()
+            if Date().timeIntervalSince(lastFetchTime) >= 5.0 {
+                updateMail(force: false)
+            }
+        }
+    }
+
+    @objc private func onWindowOcclusionChanged() {
+        syncVisibilityState()
+    }
+
+    private func syncVisibilityState() {
+        guard let win = self.window else { return }
+        if win.isVisible && !isSleeping {
+            let wasStopped = (timer == nil)
+            startPollingTimer()
+            if wasStopped && Date().timeIntervalSince(lastFetchTime) >= 5.0 {
+                updateMail(force: false)
+            }
+        } else {
+            stopPollingTimer()
+        }
     }
 
     private func build() {
         titleLabel.stringValue = "GMAIL"
         titleLabel.font = dynamicFont(size: 13, weight: .bold); titleLabel.textColor = kText
-        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.backgroundColor = .clear
+        titleLabel.isEditable = false; titleLabel.isBordered = false; titleLabel.drawsBackground = false; titleLabel.backgroundColor = .clear
         addSubview(titleLabel)
 
         badgeLabel.stringValue = "0 UNREAD"
         badgeLabel.font = dynamicFont(size: 10, weight: .bold); badgeLabel.textColor = kDim; badgeLabel.alignment = .right; badgeLabel.tag = 99
-        badgeLabel.isEditable = false; badgeLabel.isBordered = false; badgeLabel.backgroundColor = .clear
+        badgeLabel.isEditable = false; badgeLabel.isBordered = false; badgeLabel.drawsBackground = false; badgeLabel.backgroundColor = .clear
         addSubview(badgeLabel)
 
         cardView.wantsLayer = true; cardView.layer?.cornerRadius = kRadius / 2; cardView.layer?.backgroundColor = kSurface.cgColor
@@ -127,57 +184,91 @@ class MailView: BaseWidgetView {
 
         senderLabel.stringValue = "Double-click to set Gmail"
         senderLabel.font = dynamicFont(size: 11, weight: .bold); senderLabel.textColor = kText; senderLabel.lineBreakMode = .byTruncatingTail
-        senderLabel.isEditable = false; senderLabel.isBordered = false; senderLabel.backgroundColor = .clear
+        senderLabel.isEditable = false; senderLabel.isBordered = false; senderLabel.drawsBackground = false; senderLabel.backgroundColor = .clear
         cardView.addSubview(senderLabel)
 
-        subjectLabel.stringValue = "Stored privately on disk (0600)"
+        subjectLabel.stringValue = KeychainHelper.usesSystemKeychain ? "Stored securely in Keychain" : "Stored privately on disk (0600)"
         subjectLabel.font = dynamicFont(size: 10, weight: .medium); subjectLabel.textColor = kDim; subjectLabel.lineBreakMode = .byTruncatingTail; subjectLabel.tag = 99
-        subjectLabel.isEditable = false; subjectLabel.isBordered = false; subjectLabel.backgroundColor = .clear
+        subjectLabel.isEditable = false; subjectLabel.isBordered = false; subjectLabel.drawsBackground = false; subjectLabel.backgroundColor = .clear
         cardView.addSubview(subjectLabel)
     }
 
     override func layout() {
         super.layout()
         let w = bounds.width, h = bounds.height
-        titleLabel.frame = NSRect(x: 12, y: h - 28, width: 100, height: 18)
-        badgeLabel.frame = NSRect(x: w - 120, y: h - 28, width: 108, height: 18)
-        cardView.frame   = NSRect(x: 12, y: 12, width: w - 24, height: 58)
+        titleLabel.frame    = NSRect(x: 12, y: h - 28, width: 100, height: 18)
+        badgeLabel.frame    = NSRect(x: max(0, w - 120), y: h - 28, width: 108, height: 18)
+        cardView.frame      = NSRect(x: 12, y: 12, width: max(0, w - 24), height: 58)
         countNumLabel.frame = NSRect(x: 6, y: 4, width: 48, height: 50)
-        senderLabel.frame   = NSRect(x: 58, y: 30, width: w - 90, height: 16)
-        subjectLabel.frame  = NSRect(x: 58, y: 12, width: w - 90, height: 16)
+        senderLabel.frame   = NSRect(x: 58, y: 30, width: max(0, w - 90), height: 16)
+        subjectLabel.frame  = NSRect(x: 58, y: 12, width: max(0, w - 90), height: 16)
     }
 
-    private func startTimer() {
+    private func setupObservers() {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onSleep), name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onWake), name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onActiveAppChanged(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            guard let self = self, !self.isSleeping else { return }
-            self.updateMail()
-        }
     }
 
-    @objc private func onSleep() { isSleeping = true }
-    @objc private func onWake()  { isSleeping = false; updateMail() }
+    private func startPollingTimer() {
+        guard timer == nil, window?.isVisible == true, !isSleeping else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            guard let self = self, !self.isSleeping else { return }
+            guard self.window?.isVisible == true else {
+                self.stopPollingTimer()
+                return
+            }
+            self.updateMail(force: false)
+        }
+        t.tolerance = 3.0
+        timer = t
+    }
+
+    private func stopPollingTimer() {
+        timer?.invalidate()
+        timer = nil
+        fetchGeneration &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+    }
+
+    @objc private func onSleep() {
+        isSleeping = true
+        stopPollingTimer()
+    }
+
+    @objc private func onWake() {
+        isSleeping = false
+        guard window?.isVisible == true else { return }
+        startPollingTimer()
+        updateMail(force: true)
+    }
 
     @objc private func onActiveAppChanged(_ notif: Notification) {
         guard !isSleeping else { return }
+        guard window?.isVisible == true else {
+            stopPollingTimer()
+            return
+        }
+        if timer == nil { startPollingTimer() }
         guard let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let bid = app.bundleIdentifier ?? ""
         // Refresh immediately when returning to Desktop/Finder or CustomER (throttled to 5s)
         if (bid == "com.apple.finder" || app.processIdentifier == ProcessInfo.processInfo.processIdentifier),
            Date().timeIntervalSince(lastFetchTime) >= 5.0 {
-            updateMail()
+            updateMail(force: false)
         }
     }
 
     private func getGmailCredentials() -> (email: String, pass: String)? {
-        // 1. Primary: macOS Keychain
+        // 1. Primary: macOS Keychain / private .secrets.json bundle
         if let u = KeychainHelper.load(account: Self.emailAccount), !u.isEmpty,
            let p = KeychainHelper.load(account: Self.passAccount), !p.isEmpty {
             return (u, p)
         }
         // 2. Seamless one-time migration from legacy plaintext `gmail.json`
+        guard !didCheckLegacyMigration else { return nil }
+        didCheckLegacyMigration = true
         let legacyPath = AppPaths.file("gmail.json")
         if let data = try? Data(contentsOf: legacyPath),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: String],
@@ -192,6 +283,17 @@ class MailView: BaseWidgetView {
         return nil
     }
 
+    private func applyDisplayState(_ state: DisplayState, force: Bool = false) {
+        guard force || state != lastDisplayState else { return }
+        let fontChanged = force || lastDisplayState?.numSize != state.numSize
+        lastDisplayState = state
+        if countNumLabel.stringValue != state.countText { countNumLabel.stringValue = state.countText }
+        if fontChanged { countNumLabel.font = dynamicFont(size: state.numSize, weight: .bold) }
+        if badgeLabel.stringValue != state.badge { badgeLabel.stringValue = state.badge }
+        if senderLabel.stringValue != state.sender { senderLabel.stringValue = state.sender }
+        if subjectLabel.stringValue != state.subject { subjectLabel.stringValue = state.subject }
+    }
+
     private func promptConfigureGmail() {
         guard let window = self.window else { return }
         let alert = NSAlert()
@@ -202,11 +304,15 @@ class MailView: BaseWidgetView {
         let stack = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 58))
         let emailField = NSTextField(frame: NSRect(x: 0, y: 32, width: 280, height: 24))
         emailField.placeholderString = "you@gmail.com"
+        if let savedEmail = KeychainHelper.load(account: Self.emailAccount), !savedEmail.isEmpty {
+            emailField.stringValue = savedEmail
+        }
         let passField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         passField.placeholderString = "16-char Google App Password"
         stack.addSubview(emailField)
         stack.addSubview(passField)
         alert.accessoryView = stack
+        alert.window.initialFirstResponder = emailField
 
         alert.beginSheetModal(for: window) { [weak self] resp in
             guard resp == .alertFirstButtonReturn else { return }
@@ -217,43 +323,68 @@ class MailView: BaseWidgetView {
             if !email.isEmpty && !pass.isEmpty {
                 _ = KeychainHelper.save(email, account: Self.emailAccount)
                 _ = KeychainHelper.save(pass, account: Self.passAccount)
-                self?.updateMail()
+                self?.updateMail(force: true)
             }
         }
-        DispatchQueue.main.async { emailField.becomeFirstResponder() }
+        DispatchQueue.main.async { alert.window.makeFirstResponder(emailField) }
     }
 
-    private func updateMail() {
+    private func updateMail(force: Bool = false) {
         guard let creds = getGmailCredentials() else {
-            countNumLabel.stringValue = "0"
-            countNumLabel.font = dynamicFont(size: 22, weight: .bold)
-            badgeLabel.stringValue = "0 UNREAD"
-            senderLabel.stringValue = "Double-click to set Gmail"
-            subjectLabel.stringValue = "Stored privately on disk (0600)"
+            let subtitle = KeychainHelper.usesSystemKeychain ? "Stored securely in Keychain" : "Stored privately on disk (0600)"
+            applyDisplayState(DisplayState(
+                countText: "0",
+                numSize: 22,
+                badge: "0 UNREAD",
+                sender: "Double-click to set Gmail",
+                subject: subtitle
+            ))
             return
         }
-        fetchGmailOnline(user: creds.email, pass: creds.pass)
+        fetchGmailOnline(user: creds.email, pass: creds.pass, force: force)
     }
 
-    private func fetchGmailOnline(user: String, pass: String) {
+    private func fetchGmailOnline(user: String, pass: String, force: Bool) {
+        if let existing = activeTask {
+            if force {
+                existing.cancel()
+                activeTask = nil
+            } else {
+                return
+            }
+        }
         guard let url = URL(string: "https://mail.google.com/mail/feed/atom"),
               let loginData = "\(user):\(pass)".data(using: .utf8) else { return }
         lastFetchTime = Date()
+
+        fetchGeneration &+= 1
+        let gen = fetchGeneration
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
         req.setValue("Basic \(loginData.base64EncodedString())", forHTTPHeaderField: "Authorization")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            defer {
+                DispatchQueue.main.async { [weak self] in
+                    if let self = self, self.fetchGeneration == gen {
+                        self.activeTask = nil
+                    }
+                }
+            }
             guard error == nil, let http = response as? HTTPURLResponse else { return }
 
             if http.statusCode == 401 || http.statusCode == 403 {
-                DispatchQueue.main.async {
-                    self?.countNumLabel.stringValue = "!"
-                    self?.countNumLabel.font = dynamicFont(size: 22, weight: .bold)
-                    self?.badgeLabel.stringValue = "AUTH ERROR"
-                    self?.senderLabel.stringValue = "Gmail login rejected"
-                    self?.subjectLabel.stringValue = "Option+double-click to update"
+                let authErrState = DisplayState(
+                    countText: "!",
+                    numSize: 22,
+                    badge: "AUTH ERROR",
+                    sender: "Gmail login rejected",
+                    subject: "Option+double-click to update"
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.fetchGeneration == gen else { return }
+                    self.applyDisplayState(authErrState)
                 }
                 return
             }
@@ -262,26 +393,35 @@ class MailView: BaseWidgetView {
             let parser = GmailAtomParser()
             guard parser.parse(xmlData: data) else { return }
 
-            DispatchQueue.main.async {
-                let count = parser.fullCount
-                self?.countNumLabel.stringValue = "\(count)"
-                let numSize: CGFloat = count >= 1000 ? 13 : (count >= 100 ? 16 : 22)
-                self?.countNumLabel.font = dynamicFont(size: numSize, weight: .bold)
-                self?.badgeLabel.stringValue = "\(count) UNREAD"
-                if let first = parser.entries.first {
-                    let sender = first.authorName.isEmpty ? (first.authorEmail.isEmpty ? "Gmail Sender" : first.authorEmail) : first.authorName
-                    let subject = !first.title.isEmpty ? first.title : (!first.summary.isEmpty ? first.summary : "(No Subject)")
-                    self?.senderLabel.stringValue = sender
-                    self?.subjectLabel.stringValue = subject
-                } else if count > 0 {
-                    self?.senderLabel.stringValue = "Unread Email"
-                    self?.subjectLabel.stringValue = "Check Gmail Inbox"
-                } else {
-                    self?.senderLabel.stringValue = "No unread mail"
-                    self?.subjectLabel.stringValue = "All caught up!"
-                }
+            let count = parser.fullCount
+            let numSize: CGFloat = count >= 1000 ? 13 : (count >= 100 ? 16 : 22)
+            let sender: String
+            let subject: String
+            if let first = parser.entries.first {
+                sender = first.authorName.isEmpty ? (first.authorEmail.isEmpty ? "Gmail Sender" : first.authorEmail) : first.authorName
+                subject = !first.title.isEmpty ? first.title : (!first.summary.isEmpty ? first.summary : "(No Subject)")
+            } else if count > 0 {
+                sender = "Unread Email"
+                subject = "Check Gmail Inbox"
+            } else {
+                sender = "No unread mail"
+                subject = "All caught up!"
             }
-        }.resume()
+
+            let nextState = DisplayState(
+                countText: "\(count)",
+                numSize: numSize,
+                badge: "\(count) UNREAD",
+                sender: sender,
+                subject: subject
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.fetchGeneration == gen else { return }
+                self.applyDisplayState(nextState)
+            }
+        }
+        activeTask = task
+        task.resume()
     }
 
     override func applyTheme(preset: ThemePreset) {
@@ -290,6 +430,9 @@ class MailView: BaseWidgetView {
         cardView.layer?.borderColor = preset.borderColor.cgColor
         cardView.layer?.borderWidth = preset.borderWidth
         updateThemeRecursively(preset: preset)
+        if let state = lastDisplayState {
+            applyDisplayState(state, force: true)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -313,7 +456,7 @@ class MailView: BaseWidgetView {
         return menu
     }
 
-    @objc private func menuRefresh() { updateMail() }
+    @objc private func menuRefresh() { updateMail(force: true) }
     @objc private func menuOpenBrowser() {
         if let url = URL(string: "https://mail.google.com") { NSWorkspace.shared.open(url) }
     }
