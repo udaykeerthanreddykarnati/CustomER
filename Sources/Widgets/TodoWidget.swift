@@ -36,6 +36,10 @@ struct Reminder: Codable, Equatable {
         updatedAt = try container.decodeIfPresent(Double.self, forKey: .updatedAt) ?? createdAt.timeIntervalSince1970
         isDeleted = try container.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
     }
+
+    func contentMatches(_ other: Reminder) -> Bool {
+        title == other.title && isCompleted == other.isCompleted && isStarred == other.isStarred
+    }
 }
 
 final class ReminderStore {
@@ -62,7 +66,7 @@ final class ReminderStore {
             AppPaths.writeAtomically(data, to: url)
         }
         if pushCloud {
-            TutuSyncServer.shared.pushStateToCloud()
+            TutuSyncServer.shared.markLocalChangeAndSync()
         }
     }
 
@@ -92,7 +96,83 @@ final class ReminderStore {
     /// Authoritative sync for legacy mobile clients (e.g. tututodo v1.0.1 APK) that omit deleted
     /// tasks from the array instead of sending `isDeleted` tombstones or per-task `updatedAt`.
     func replaceFromLegacyRemote(_ remoteItems: [Reminder]) {
-        allRecords = remoteItems.sorted { $0.createdAt < $1.createdAt }
+        let localByID = Dictionary(
+            items.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+        )
+        let now = Date().timeIntervalSince1970
+        var updated: [Reminder] = []
+        updated.reserveCapacity(remoteItems.count)
+        for var remote in remoteItems {
+            remote.isDeleted = false
+            if let existing = localByID[remote.id], existing.contentMatches(remote) {
+                remote.updatedAt = existing.updatedAt
+            } else {
+                remote.updatedAt = now
+            }
+            updated.append(remote)
+        }
+        allRecords = updated.sorted { $0.createdAt < $1.createdAt }
+        save(pushCloud: false)
+    }
+
+    /// Conflict-safe 3-way merge between last confirmed synced `baseline`, current active `items`
+    /// (`local`), and an authoritative snapshot `remote` from a legacy mobile client.
+    func threeWayMerge(baseline: [Reminder], remote: [Reminder], remoteUpdatedAt: Double) {
+        let baseByID = Dictionary(
+            baseline.filter { !$0.isDeleted }.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+        )
+        let localByID = Dictionary(
+            items.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+        )
+        let remoteByID = Dictionary(
+            remote.filter { !$0.isDeleted }.map { ($0.id, $0) },
+            uniquingKeysWith: { a, b in a.updatedAt >= b.updatedAt ? a : b }
+        )
+        let allIDs = Set(baseByID.keys).union(localByID.keys).union(remoteByID.keys)
+        var merged: [Reminder] = []
+        merged.reserveCapacity(allIDs.count)
+
+        for id in allIDs {
+            let b = baseByID[id]
+            let l = localByID[id]
+            let r = remoteByID[id]
+
+            switch (b, l, r) {
+            case (nil, let local?, nil):
+                merged.append(local)
+            case (nil, nil, let rem?):
+                merged.append(rem)
+            case (nil, let local?, let rem?):
+                merged.append(local.updatedAt >= remoteUpdatedAt ? local : rem)
+            case (let base?, nil, let rem?):
+                if !rem.contentMatches(base) {
+                    merged.append(rem)
+                }
+            case (let base?, let local?, nil):
+                if !local.contentMatches(base) {
+                    merged.append(local)
+                }
+            case (let base?, let local?, let rem?):
+                let localChanged = !local.contentMatches(base)
+                let remoteChanged = !rem.contentMatches(base)
+                if localChanged && !remoteChanged {
+                    merged.append(local)
+                } else if remoteChanged && !localChanged {
+                    merged.append(rem)
+                } else if !localChanged && !remoteChanged {
+                    merged.append(local)
+                } else {
+                    merged.append(remoteUpdatedAt > local.updatedAt ? rem : local)
+                }
+            default:
+                break
+            }
+        }
+
+        allRecords = merged.sorted { $0.createdAt < $1.createdAt }
         save(pushCloud: false)
     }
 
@@ -809,6 +889,7 @@ class TodoView: BaseWidgetView {
             hideQRPanel()
         } else {
             hidePanel()
+            TutuSyncServer.shared.syncNow(force: true)
             qrShown = true
             qrPanel.refreshQR()
             qrPanel.isHidden = false
@@ -816,6 +897,22 @@ class TodoView: BaseWidgetView {
                 ctx.duration = 0.18; qrPanel.animator().alphaValue = 1
             }
         }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let syncNowItem = NSMenuItem(title: "Sync Now", action: #selector(syncNowTapped), keyEquivalent: "")
+        syncNowItem.target = self
+        menu.addItem(syncNowItem)
+
+        let statusItem = NSMenuItem(title: TutuSyncServer.shared.cloudStatusSummary, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        return menu
+    }
+
+    @objc private func syncNowTapped() {
+        TutuSyncServer.shared.syncNow(force: true)
     }
 
     func hideQRPanel() {

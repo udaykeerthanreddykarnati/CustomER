@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Network
 import Security
@@ -8,6 +9,7 @@ final class TutuSyncServer {
     static let shared = TutuSyncServer()
 
     private var listener: NWListener?
+    private var pathMonitor: NWPathMonitor?
     private var cloudTimer: Timer?
     private var isSleeping = false
     private var observersRegistered = false
@@ -17,15 +19,34 @@ final class TutuSyncServer {
     private let netQueue = DispatchQueue(label: "com.customER.sync.network", qos: .utility)
 
     private var _syncVersion: Int = 1
-    private var _lastAppliedPhoneVersion: Int = -1
     private var _lastEtag: String = ""
+    private var _lastSyncedDigest: String = ""
+    private var _hasPendingLocalChanges: Bool = false
+    private var _hasPendingThemeChange: Bool = false
+    private var _lastSyncedBaseline: [Reminder] = []
+    private var _hasBaselineSnapshot: Bool = false
+    private var _localMutationGen: Int = 0
+    private var _isSyncInFlight: Bool = false
+    private var _needsResyncAfterCurrent: Bool = false
+    private var _consecutiveFailures: Int = 0
+    private var _lastSyncSuccessAt: Date?
+    private var _lastSyncError: String?
+    private var _lastDesktopTriggerAt: Date = .distantPast
+    private var _lastPathSatisfied: Bool?
+    private var _lastPathInterfaces: Set<NWInterface.InterfaceType> = []
     private var _apiToken: String?
-    private var _isPullInFlight = false
-    private var pendingPushWorkItem: DispatchWorkItem?
+    private var pendingSyncWorkItem: DispatchWorkItem?
+    private var retryWorkItem: DispatchWorkItem?
 
     private static let apiTokenAccount = "sync.lan.api_token"
     private static let gistIdAccount = "sync.github.gist_id"
     private static let gistTokenAccount = "sync.github.gist_token"
+    private static let defaultsVersionKey = "tutu_sync_version"
+    private static let defaultsEtagKey = "tutu_sync_last_etag"
+    private static let defaultsDigestKey = "tutu_sync_last_digest"
+    private static let defaultsPendingLocalKey = "tutu_sync_has_pending_local"
+    private static let defaultsPendingThemeKey = "tutu_sync_has_pending_theme"
+    private static let defaultsBaselineKey = "tutu_sync_last_baseline_json"
     private static let headerSeparator = Data("\r\n\r\n".utf8)
     private static let maxHeaderBytes = 16 * 1024
     private static let maxBodyBytes = 512 * 1024
@@ -42,12 +63,61 @@ final class TutuSyncServer {
         return URLSession(configuration: cfg)
     }()
 
+    private init() {
+        loadPersistedSyncState()
+    }
+
     deinit {
         cloudTimer?.invalidate()
-        pendingPushWorkItem?.cancel()
+        pendingSyncWorkItem?.cancel()
+        retryWorkItem?.cancel()
+        pathMonitor?.cancel()
         listener?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    private func loadPersistedSyncState() {
+        let defaults = UserDefaults.standard
+        let savedVersion = defaults.integer(forKey: Self.defaultsVersionKey)
+        _syncVersion = max(1, savedVersion)
+        _lastEtag = defaults.string(forKey: Self.defaultsEtagKey) ?? ""
+        _lastSyncedDigest = defaults.string(forKey: Self.defaultsDigestKey) ?? ""
+        _hasPendingLocalChanges = defaults.bool(forKey: Self.defaultsPendingLocalKey)
+        _hasPendingThemeChange = defaults.bool(forKey: Self.defaultsPendingThemeKey)
+        if let baselineData = defaults.data(forKey: Self.defaultsBaselineKey),
+           let decoded = try? JSONDecoder().decode([Reminder].self, from: baselineData) {
+            _lastSyncedBaseline = decoded
+            _hasBaselineSnapshot = true
+        }
+    }
+
+    private func persistBaselineLocked(_ items: [Reminder]) {
+        _lastSyncedBaseline = items
+        _hasBaselineSnapshot = true
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsBaselineKey)
+        }
+    }
+
+    var cloudStatusSummary: String {
+        guard loadCloudConfig() != nil else { return "Cloud Sync: Not configured" }
+        return stateQueue.sync {
+            if _isSyncInFlight { return "Cloud Sync: Syncing..." }
+            if let err = _lastSyncError, !err.isEmpty {
+                return "Cloud Sync: Pending retry (\(err))"
+            }
+            if _hasPendingLocalChanges || _hasPendingThemeChange {
+                return "Cloud Sync: Pending retry"
+            }
+            if let last = _lastSyncSuccessAt {
+                let elapsed = max(0, Int(Date().timeIntervalSince(last)))
+                if elapsed < 5 { return "Cloud Sync: Synced just now" }
+                if elapsed < 60 { return "Cloud Sync: Synced \(elapsed)s ago" }
+                return "Cloud Sync: Synced \(elapsed / 60)m ago"
+            }
+            return "Cloud Sync: Waiting..."
+        }
     }
 
     /// Random 32-char hex token required on all LAN API requests (`/api/state`, `/api/mutate`).
@@ -167,17 +237,52 @@ final class TutuSyncServer {
             NSWorkspace.shared.notificationCenter.addObserver(
                 self, selector: #selector(onDidWake), name: NSWorkspace.didWakeNotification, object: nil
             )
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(onActiveAppChanged(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil
+            )
             NotificationCenter.default.addObserver(
                 self, selector: #selector(onThemeChanged), name: ThemeManager.notifName, object: nil
             )
         }
 
+        startPathMonitorIfNeeded()
         startCloudTimerIfConfigured()
+    }
+
+    private func startPathMonitorIfNeeded() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let satisfied = (path.status == .satisfied)
+            var activeTypes = Set<NWInterface.InterfaceType>()
+            for iface in path.availableInterfaces where path.usesInterfaceType(iface.type) {
+                activeTypes.insert(iface.type)
+            }
+            let shouldSync: Bool = self.stateQueue.sync {
+                let prevSatisfied = self._lastPathSatisfied
+                let prevTypes = self._lastPathInterfaces
+                self._lastPathSatisfied = satisfied
+                self._lastPathInterfaces = activeTypes
+                guard satisfied else { return false }
+                if prevSatisfied == nil { return false }
+                return (prevSatisfied == false) || (activeTypes != prevTypes)
+            }
+            if shouldSync {
+                self.syncNow(debounce: 1.0, force: false)
+            }
+        }
+        monitor.start(queue: netQueue)
+        pathMonitor = monitor
     }
 
     @objc private func onThemeChanged() {
         guard loadCloudConfig() != nil else { return }
-        pushStateToCloud(debounce: 1.0)
+        stateQueue.async {
+            self._hasPendingThemeChange = true
+            UserDefaults.standard.set(true, forKey: Self.defaultsPendingThemeKey)
+        }
+        syncNow(debounce: 1.0, force: false)
     }
 
     @objc private func onWillSleep() {
@@ -187,85 +292,74 @@ final class TutuSyncServer {
     @objc private func onDidWake() {
         isSleeping = false
         if loadCloudConfig() != nil {
-            pullStateFromCloud()
+            syncNow(debounce: 2.5, force: true)
+        }
+    }
+
+    @objc private func onActiveAppChanged(_ notif: Notification) {
+        guard loadCloudConfig() != nil, !isSleeping else { return }
+        guard let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == "com.apple.finder" else { return }
+        let shouldTrigger: Bool = stateQueue.sync {
+            let now = Date()
+            guard now.timeIntervalSince(_lastDesktopTriggerAt) >= 5.0 else { return false }
+            _lastDesktopTriggerAt = now
+            return true
+        }
+        if shouldTrigger {
+            syncNow(debounce: 0.2, force: false)
         }
     }
 
     private func startCloudTimerIfConfigured() {
         guard cloudTimer == nil, loadCloudConfig() != nil else { return }
-        // First bootstrap from the Gist so we adopt its monotonic version counter and
-        // preserve any offline phone edits before pushing local Mac changes.
-        bootstrapCloudSync()
+        // Run initial pull-first sync immediately so offline phone edits are never overwritten.
+        syncNow(debounce: 0, force: true)
         // 15s polling with ETag + sleep pause avoids GitHub rate limits and battery drain.
         let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             guard let self = self, !self.isSleeping else { return }
-            self.pullStateFromCloud()
+            self.syncNow(debounce: 0, force: false)
         }
         timer.tolerance = 3.0
         cloudTimer = timer
     }
 
-    private func bootstrapCloudSync() {
-        guard let cfg = loadCloudConfig(),
-              let url = URL(string: "https://api.github.com/gists/\(cfg.gistId)") else { return }
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
-        req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
-
-        cloudSession.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            guard error == nil,
-                  let httpResp = response as? HTTPURLResponse,
-                  httpResp.statusCode == 200,
-                  let data = data else { return }
-
-            guard let gistJson = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let files = gistJson["files"] as? [String: Any],
-                  let fileObj = files["tututodo_state.json"] as? [String: Any],
-                  let contentStr = fileObj["content"] as? String,
-                  let contentData = contentStr.data(using: .utf8),
-                  let json = (try? JSONSerialization.jsonObject(with: contentData)) as? [String: Any] else {
-                // Gist exists and responded 200 OK without a valid state file; seed initial Mac state.
-                self.pushStateToCloud(debounce: 0)
-                return
-            }
-
-            if let newEtag = httpResp.value(forHTTPHeaderField: "ETag") {
-                self.stateQueue.async { self._lastEtag = newEtag }
-            }
-
-            let remoteVersion = (json["version"] as? Int) ?? 0
-            let source = (json["source"] as? String) ?? ""
-            let remoteUpdatedAt = (json["updatedAt"] as? Double) ?? 0
-            let rawReminders = (json["reminders"] as? [[String: Any]]) ?? []
-
-            self.stateQueue.sync {
-                self._syncVersion = max(self._syncVersion, remoteVersion)
-            }
-
-            DispatchQueue.main.async {
-                let localLatest = ReminderStore.shared.latestUpdatedAt
-                if source == "phone" && remoteUpdatedAt > localLatest {
-                    self.stateQueue.sync { self._lastAppliedPhoneVersion = remoteVersion }
-                    self.applyRemoteReminders(rawReminders)
-                } else {
-                    self.pushStateToCloud(debounce: 0)
-                }
-            }
-        }.resume()
+    /// Marks local reminder data dirty (persisted across restarts) and triggers a pull-before-push sync.
+    func markLocalChangeAndSync(debounce: TimeInterval = 0.35) {
+        stateQueue.async {
+            self._localMutationGen += 1
+            self._hasPendingLocalChanges = true
+            UserDefaults.standard.set(true, forKey: Self.defaultsPendingLocalKey)
+        }
+        syncNow(debounce: debounce, force: false)
     }
 
+    /// Backward-compatible entry point for cloud sync requests.
     func pushStateToCloud(debounce: TimeInterval = 0.35) {
+        stateQueue.async {
+            self._hasPendingThemeChange = true
+            UserDefaults.standard.set(true, forKey: Self.defaultsPendingThemeKey)
+        }
+        syncNow(debounce: debounce, force: false)
+    }
+
+    /// Schedules a serialized pull-before-push sync cycle.
+    func syncNow(debounce: TimeInterval = 0, force: Bool = false) {
         guard loadCloudConfig() != nil else { return }
+        if force {
+            stateQueue.async {
+                self._lastEtag = ""
+                UserDefaults.standard.set("", forKey: Self.defaultsEtagKey)
+            }
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.pendingPushWorkItem?.cancel()
+            self.pendingSyncWorkItem?.cancel()
+            self.retryWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                self?.performCloudPush()
+                self?.runSyncCycle()
             }
-            self.pendingPushWorkItem = work
+            self.pendingSyncWorkItem = work
             if debounce <= 0 {
                 work.perform()
             } else {
@@ -274,43 +368,316 @@ final class TutuSyncServer {
         }
     }
 
-    private func performCloudPush() {
-        guard let cfg = loadCloudConfig() else { return }
-        let version: Int = stateQueue.sync {
-            _syncVersion += 1
-            return _syncVersion
-        }
-        let stateData = buildStateJSON(source: "mac", version: version)
-        guard let stateStr = String(data: stateData, encoding: .utf8),
+    private func runSyncCycle() {
+        guard let cfg = loadCloudConfig(),
               let url = URL(string: "https://api.github.com/gists/\(cfg.gistId)") else { return }
 
-        let bodyObj: [String: Any] = [
-            "files": [
-                "tututodo_state.json": ["content": stateStr]
-            ]
-        ]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PATCH"
+        struct SyncSnapshot {
+            let etag: String
+            let lastDigest: String
+            let hasPendingLocal: Bool
+            let hasPendingTheme: Bool
+            let baseline: [Reminder]
+            let hasBaseline: Bool
+            let mutationGen: Int
+        }
+
+        let snapshot: SyncSnapshot? = stateQueue.sync {
+            if _isSyncInFlight {
+                _needsResyncAfterCurrent = true
+                return nil
+            }
+            _isSyncInFlight = true
+            _needsResyncAfterCurrent = false
+            return SyncSnapshot(
+                etag: _lastEtag,
+                lastDigest: _lastSyncedDigest,
+                hasPendingLocal: _hasPendingLocalChanges,
+                hasPendingTheme: _hasPendingThemeChange,
+                baseline: _lastSyncedBaseline,
+                hasBaseline: _hasBaselineSnapshot,
+                mutationGen: _localMutationGen
+            )
+        }
+        guard let snap = snapshot else { return }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
         req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
-        req.httpBody = bodyData
-        req.timeoutInterval = 8.0
-        cloudSession.dataTask(with: req) { [weak self] _, response, error in
-            if error == nil,
-               let http = response as? HTTPURLResponse,
-               http.statusCode == 200,
-               let etag = http.value(forHTTPHeaderField: "ETag") {
-                self?.stateQueue.async { self?._lastEtag = etag }
+        if !snap.etag.isEmpty {
+            req.setValue(snap.etag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        cloudSession.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+
+            if let error = error {
+                self.handleSyncFailure(
+                    "offline",
+                    shouldRetry: snap.hasPendingLocal || snap.hasPendingTheme,
+                    detail: error.localizedDescription
+                )
+                return
+            }
+            guard let httpResp = response as? HTTPURLResponse else {
+                self.handleSyncFailure(
+                    "no response",
+                    shouldRetry: snap.hasPendingLocal || snap.hasPendingTheme
+                )
+                return
+            }
+
+            if httpResp.statusCode == 304 {
+                if snap.hasPendingLocal || snap.hasPendingTheme {
+                    self.performSerializedPush(cfg: cfg, expectedMutationGen: snap.mutationGen)
+                } else {
+                    self.stateQueue.async {
+                        self._lastSyncSuccessAt = Date()
+                        self._consecutiveFailures = 0
+                        self._lastSyncError = nil
+                    }
+                    self.finishSyncCycle()
+                }
+                return
+            }
+
+            guard httpResp.statusCode == 200, let data = data else {
+                self.handleSyncFailure(
+                    "HTTP \(httpResp.statusCode)",
+                    shouldRetry: snap.hasPendingLocal || snap.hasPendingTheme
+                )
+                return
+            }
+
+            let newEtag = httpResp.value(forHTTPHeaderField: "ETag") ?? ""
+            if !newEtag.isEmpty {
+                self.stateQueue.async {
+                    self._lastEtag = newEtag
+                    UserDefaults.standard.set(newEtag, forKey: Self.defaultsEtagKey)
+                }
+            }
+
+            guard let gistJson = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let files = gistJson["files"] as? [String: Any],
+                  let fileObj = files["tututodo_state.json"] as? [String: Any],
+                  let contentStr = fileObj["content"] as? String,
+                  let contentData = contentStr.data(using: .utf8),
+                  let json = (try? JSONSerialization.jsonObject(with: contentData)) as? [String: Any] else {
+                // Gist responded 200 OK without a valid state file; seed initial Mac state.
+                self.performSerializedPush(cfg: cfg, expectedMutationGen: snap.mutationGen)
+                return
+            }
+
+            let remoteDigest = Self.sha256Hex(contentData)
+            let source = (json["source"] as? String) ?? ""
+            let remoteVersion = (json["version"] as? Int) ?? 0
+            let remoteUpdatedAt = (json["updatedAt"] as? Double) ?? 0
+            let schemaVersion = (json["schemaVersion"] as? Int) ?? 1
+            let rawReminders = (json["reminders"] as? [[String: Any]]) ?? []
+            let remoteChanged = (remoteDigest != snap.lastDigest)
+
+            self.stateQueue.async {
+                if remoteVersion > self._syncVersion {
+                    self._syncVersion = remoteVersion
+                    UserDefaults.standard.set(remoteVersion, forKey: Self.defaultsVersionKey)
+                }
+            }
+
+            let parsedReminders = self.parseRemoteReminders(rawReminders)
+
+            if source == "phone" && remoteChanged {
+                let allHaveTombstones = !rawReminders.isEmpty && rawReminders.allSatisfy { $0["isDeleted"] != nil }
+                DispatchQueue.main.async {
+                    let pendingNow: (local: Bool, theme: Bool, gen: Int, baseline: [Reminder], hasBaseline: Bool) = self.stateQueue.sync {
+                        (
+                            self._hasPendingLocalChanges,
+                            self._hasPendingThemeChange,
+                            self._localMutationGen,
+                            self._lastSyncedBaseline,
+                            self._hasBaselineSnapshot
+                        )
+                    }
+
+                    if pendingNow.local {
+                        if pendingNow.hasBaseline {
+                            ReminderStore.shared.threeWayMerge(
+                                baseline: pendingNow.baseline,
+                                remote: parsedReminders,
+                                remoteUpdatedAt: remoteUpdatedAt
+                            )
+                        } else {
+                            let remoteIDs = Set(parsedReminders.map(\.id))
+                            let localOnly = ReminderStore.shared.items.filter { !remoteIDs.contains($0.id) }
+                            ReminderStore.shared.replaceFromLegacyRemote(parsedReminders + localOnly)
+                        }
+                        NotificationCenter.default.post(name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
+                        self.performSerializedPush(cfg: cfg, expectedMutationGen: pendingNow.gen)
+                    } else {
+                        if schemaVersion >= 2 || allHaveTombstones {
+                            ReminderStore.shared.mergeFromRemote(parsedReminders)
+                        } else {
+                            ReminderStore.shared.replaceFromLegacyRemote(parsedReminders)
+                        }
+                        let activeSnapshot = ReminderStore.shared.items
+                        self.stateQueue.async {
+                            self._lastSyncedDigest = remoteDigest
+                            UserDefaults.standard.set(remoteDigest, forKey: Self.defaultsDigestKey)
+                            self.persistBaselineLocked(activeSnapshot)
+                            self._lastSyncSuccessAt = Date()
+                            self._consecutiveFailures = 0
+                            self._lastSyncError = nil
+                        }
+                        NotificationCenter.default.post(name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
+                        if pendingNow.theme {
+                            self.performSerializedPush(cfg: cfg, expectedMutationGen: pendingNow.gen)
+                        } else {
+                            self.finishSyncCycle()
+                        }
+                    }
+                }
+                return
+            }
+
+            if snap.hasPendingLocal || snap.hasPendingTheme {
+                self.performSerializedPush(cfg: cfg, expectedMutationGen: snap.mutationGen)
+            } else {
+                DispatchQueue.main.async {
+                    let activeSnapshot = ReminderStore.shared.items
+                    self.stateQueue.async {
+                        if !self._hasBaselineSnapshot {
+                            self.persistBaselineLocked(activeSnapshot)
+                        }
+                        self._lastSyncedDigest = remoteDigest
+                        UserDefaults.standard.set(remoteDigest, forKey: Self.defaultsDigestKey)
+                        self._lastSyncSuccessAt = Date()
+                        self._consecutiveFailures = 0
+                        self._lastSyncError = nil
+                    }
+                    self.finishSyncCycle()
+                }
             }
         }.resume()
     }
 
-    private func applyRemoteReminders(_ rawReminders: [[String: Any]]) {
-        let hasPerItemMeta = rawReminders.contains { $0["updatedAt"] != nil || $0["isDeleted"] != nil }
+    private func performSerializedPush(cfg: (gistId: String, token: String), expectedMutationGen: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let version: Int = self.stateQueue.sync {
+                self._syncVersion += 1
+                UserDefaults.standard.set(self._syncVersion, forKey: Self.defaultsVersionKey)
+                return self._syncVersion
+            }
+            let pushedItems = ReminderStore.shared.items
+            let stateData = self.buildStateJSON(source: "mac", version: version, includeItemUpdatedAt: false)
+            let pushedDigest = Self.sha256Hex(stateData)
+
+            guard let stateStr = String(data: stateData, encoding: .utf8),
+                  let url = URL(string: "https://api.github.com/gists/\(cfg.gistId)") else {
+                self.handleSyncFailure("encode error", shouldRetry: true)
+                return
+            }
+
+            let bodyObj: [String: Any] = [
+                "files": [
+                    "tututodo_state.json": ["content": stateStr]
+                ]
+            ]
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+                self.handleSyncFailure("encode error", shouldRetry: true)
+                return
+            }
+
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+            req.httpMethod = "PATCH"
+            req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
+            req.httpBody = bodyData
+
+            self.cloudSession.dataTask(with: req) { [weak self] _, response, error in
+                guard let self = self else { return }
+                if let error = error {
+                    self.handleSyncFailure("push offline", shouldRetry: true, detail: error.localizedDescription)
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    self.handleSyncFailure("push no response", shouldRetry: true)
+                    return
+                }
+                guard http.statusCode == 200 else {
+                    self.handleSyncFailure("push HTTP \(http.statusCode)", shouldRetry: true)
+                    return
+                }
+
+                let newEtag = http.value(forHTTPHeaderField: "ETag") ?? ""
+                self.stateQueue.async {
+                    self._lastEtag = newEtag
+                    UserDefaults.standard.set(newEtag, forKey: Self.defaultsEtagKey)
+                    self._lastSyncedDigest = pushedDigest
+                    UserDefaults.standard.set(pushedDigest, forKey: Self.defaultsDigestKey)
+                    self.persistBaselineLocked(pushedItems)
+                    self._lastSyncSuccessAt = Date()
+                    self._consecutiveFailures = 0
+                    self._lastSyncError = nil
+                    self._hasPendingThemeChange = false
+                    UserDefaults.standard.set(false, forKey: Self.defaultsPendingThemeKey)
+
+                    if self._localMutationGen == expectedMutationGen {
+                        self._hasPendingLocalChanges = false
+                        UserDefaults.standard.set(false, forKey: Self.defaultsPendingLocalKey)
+                    } else {
+                        self._needsResyncAfterCurrent = true
+                    }
+                }
+                self.finishSyncCycle()
+            }.resume()
+        }
+    }
+
+    private func handleSyncFailure(_ label: String, shouldRetry: Bool, detail: String? = nil) {
+        let retryDelay: TimeInterval? = stateQueue.sync {
+            _consecutiveFailures += 1
+            _lastSyncError = label
+            guard shouldRetry else { return nil }
+            let exp = min(_consecutiveFailures - 1, 3)
+            return min(30.0, Double(4 * (1 << exp)))
+        }
+        _ = detail
+        finishSyncCycle()
+
+        if let delay = retryDelay {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.retryWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, !self.isSleeping else { return }
+                    self.syncNow(debounce: 0, force: false)
+                }
+                self.retryWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+    }
+
+    private func finishSyncCycle() {
+        let runAgain: Bool = stateQueue.sync {
+            _isSyncInFlight = false
+            if _needsResyncAfterCurrent {
+                _needsResyncAfterCurrent = false
+                return true
+            }
+            return false
+        }
+        if runAgain {
+            syncNow(debounce: 0.25, force: false)
+        }
+    }
+
+    private func parseRemoteReminders(_ rawReminders: [[String: Any]]) -> [Reminder] {
         var parsed: [Reminder] = []
+        parsed.reserveCapacity(rawReminders.count)
         for item in rawReminders {
             guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty else { continue }
@@ -327,75 +694,11 @@ final class TutuSyncServer {
             }
             parsed.append(r)
         }
-        if hasPerItemMeta {
-            ReminderStore.shared.mergeFromRemote(parsed)
-        } else {
-            ReminderStore.shared.replaceFromLegacyRemote(parsed)
-        }
-        NotificationCenter.default.post(name: NSNotification.Name("com.user.tututodo.reload"), object: nil)
+        return parsed
     }
 
-    private func pullStateFromCloud() {
-        guard let cfg = loadCloudConfig(),
-              let url = URL(string: "https://api.github.com/gists/\(cfg.gistId)") else { return }
-
-        let canStart: Bool = stateQueue.sync {
-            guard !_isPullInFlight else { return false }
-            _isPullInFlight = true
-            return true
-        }
-        guard canStart else { return }
-
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.setValue("Bearer \(cfg.token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("CustomER-mac", forHTTPHeaderField: "User-Agent")
-        let etag = stateQueue.sync { _lastEtag }
-        if !etag.isEmpty {
-            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        req.timeoutInterval = 6.0
-
-        cloudSession.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            defer { self.stateQueue.async { self._isPullInFlight = false } }
-
-            guard error == nil,
-                  let httpResp = response as? HTTPURLResponse else { return }
-            if httpResp.statusCode == 304 { return }
-            guard httpResp.statusCode == 200 else { return }
-            if let newEtag = httpResp.value(forHTTPHeaderField: "ETag") {
-                self.stateQueue.async { self._lastEtag = newEtag }
-            }
-            guard let data = data,
-                  let gistJson = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let files = gistJson["files"] as? [String: Any],
-                  let fileObj = files["tututodo_state.json"] as? [String: Any],
-                  let contentStr = fileObj["content"] as? String,
-                  let contentData = contentStr.data(using: .utf8),
-                  let json = (try? JSONSerialization.jsonObject(with: contentData)) as? [String: Any] else { return }
-
-            let source = (json["source"] as? String) ?? ""
-            let version = (json["version"] as? Int) ?? 0
-            self.stateQueue.async {
-                if version > self._syncVersion { self._syncVersion = version }
-            }
-            guard source == "phone",
-                  let rawReminders = json["reminders"] as? [[String: Any]] else { return }
-
-            let shouldApply: Bool = self.stateQueue.sync {
-                guard version != self._lastAppliedPhoneVersion else { return false }
-                self._lastAppliedPhoneVersion = version
-                self._syncVersion = max(self._syncVersion, version)
-                return true
-            }
-            guard shouldApply else { return }
-
-            DispatchQueue.main.async {
-                self.applyRemoteReminders(rawReminders)
-            }
-        }.resume()
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Embedded Local HTTP Server
@@ -511,18 +814,22 @@ final class TutuSyncServer {
         return diff == 0
     }
 
-    private func buildStateJSON(source: String = "mac", version: Int = 1) -> Data {
+    private func buildStateJSON(source: String = "mac", version: Int = 1, includeItemUpdatedAt: Bool = true) -> Data {
         // Send only active (non-deleted) reminders so legacy mobile clients (tututodo v1.0.1)
-        // never render soft-deleted tombstones as live tasks.
+        // never render soft-deleted tombstones as live tasks. For Gist pushes, also omit
+        // per-item `updatedAt` so legacy mobile clients cannot echo stale timestamps back.
         let remindersArray: [[String: Any]] = ReminderStore.shared.items.map { r in
-            [
+            var dict: [String: Any] = [
                 "id": r.id.uuidString.uppercased(),
                 "title": r.title,
                 "isCompleted": r.isCompleted,
                 "isStarred": r.isStarred,
-                "createdAt": r.createdAt.timeIntervalSinceReferenceDate,
-                "updatedAt": r.updatedAt
+                "createdAt": r.createdAt.timeIntervalSinceReferenceDate
             ]
+            if includeItemUpdatedAt {
+                dict["updatedAt"] = r.updatedAt
+            }
+            return dict
         }
         let payload: [String: Any] = [
             "source": source,
@@ -538,7 +845,7 @@ final class TutuSyncServer {
             ],
             "reminders": remindersArray
         ]
-        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        return (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{}".utf8)
     }
 
     private func routeRequest(conn: NWConnection, headerStr: String, bodyData: Data) {
